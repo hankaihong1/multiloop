@@ -1682,3 +1682,70 @@ async def test_cancel_scope_concurrent_shield_toggle_and_cache_consistency() -> 
             t.join(timeout=2.0)
 
     assert errors == []
+
+
+@pytest.mark.asyncio
+async def test_sleep_negative_inf_raises_value_error_and_pos_inf_waits_until_cancelled() -> None:
+    """sleep(-inf) raises ValueError; sleep(+inf) suspends cleanly until CancelScope fires."""
+    with pytest.raises(ValueError, match="NaN or negative infinity"):
+        await sleep(float("-inf"))
+
+    async with move_on_after(0.02) as scope:
+        await sleep(float("inf"))
+    assert scope.cancelled_caught is True
+
+
+@pytest.mark.asyncio
+async def test_cancel_scope_non_lifo_exit_raises_runtime_error() -> None:
+    """Exiting outer CancelScope before inner CancelScope raises RuntimeError fail-fast."""
+    outer = CancelScope()
+    inner = CancelScope()
+    await outer.__aenter__()
+    await inner.__aenter__()
+    with pytest.raises(RuntimeError, match="LIFO"):
+        await outer.__aexit__(None, None, None)
+    await inner.__aexit__(None, None, None)
+    await outer.__aexit__(None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_cancel_scope_cross_task_exit_raises_runtime_error() -> None:
+    """Exiting CancelScope from a different task raises RuntimeError."""
+    scope = CancelScope()
+    await scope.__aenter__()
+
+    async def foreign_exit() -> None:
+        await scope.__aexit__(None, None, None)
+
+    with pytest.raises(RuntimeError, match="same task"):
+        await asyncio.create_task(foreign_exit())
+    await scope.__aexit__(None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_wait_cancellable_double_external_cancel_drains_child_finally() -> None:
+    """Double external task.cancel() in wait_cancellable must drain child cleanup instead of abandoning it."""
+    cleanup_started = asyncio.Event()
+    cleanup_finished = asyncio.Event()
+
+    async def slow_cleanup_coro() -> None:
+        try:
+            await asyncio.sleep(10.0)
+        finally:
+            cleanup_started.set()
+            await asyncio.sleep(0.03)
+            cleanup_finished.set()
+
+    async def parent() -> None:
+        async with CancelScope():
+            await wait_cancellable(slow_cleanup_coro())
+
+    task = asyncio.create_task(parent())
+    await asyncio.sleep(0.01)
+    task.cancel()
+    await cleanup_started.wait()
+    task.cancel()  # Second external cancel while child is awaiting async finally
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2.0)
+    assert cleanup_finished.is_set()

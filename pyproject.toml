@@ -1,6 +1,6 @@
 [project]
 name = "multiloop"
-version = "0.1.5"
+version = "0.2.0"
 description = "High-performance multi-event-loop concurrency engine for Python 3.14t with Rust core"
 readme = "README.md"
 license = "MIT"

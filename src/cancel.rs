@@ -161,32 +161,38 @@ impl RawTaskCancelState {
 
     pub fn pop_scope(&self, entry_id: u64) -> PyResult<bool> {
         let mut guard = self.state.lock();
-        match guard.scopes.iter().rposition(|s| s.entry_id == entry_id) {
-            Some(pos) => {
-                let slot = guard.scopes.remove(pos);
-                self.sync_caches(&guard.scopes);
-                Ok(slot.cancel_called)
-            }
-            None => Err(PyRuntimeError::new_err(format!(
+        if guard.scopes.last().is_some_and(|s| s.entry_id == entry_id) {
+            let slot = guard.scopes.pop().unwrap();
+            self.sync_caches(&guard.scopes);
+            Ok(slot.cancel_called)
+        } else if guard.scopes.iter().any(|s| s.entry_id == entry_id) {
+            Err(PyRuntimeError::new_err(format!(
+                "CancelScope entry_id {entry_id} exited out of LIFO order"
+            )))
+        } else {
+            Err(PyRuntimeError::new_err(format!(
                 "CancelScope entry_id {entry_id} not found on stack"
-            ))),
+            )))
         }
     }
 
-    /// Atomically pop `entry_id` from the task cancel stack and return
+    /// Atomically pop `entry_id` from the top of the task cancel stack and return
     /// `(self_cancelled, outer_unshielded_cancelled)`.
     pub fn pop_scope_status(&self, entry_id: u64) -> PyResult<(bool, bool)> {
         let mut guard = self.state.lock();
-        match guard.scopes.iter().rposition(|s| s.entry_id == entry_id) {
-            Some(pos) => {
-                let slot = guard.scopes.remove(pos);
-                self.sync_caches(&guard.scopes);
-                let outer_cancelled = !slot.shield && is_cancelled_inner(&guard.scopes[..pos]);
-                Ok((slot.cancel_called, outer_cancelled))
-            }
-            None => Err(PyRuntimeError::new_err(format!(
+        if guard.scopes.last().is_some_and(|s| s.entry_id == entry_id) {
+            let slot = guard.scopes.pop().unwrap();
+            self.sync_caches(&guard.scopes);
+            let outer_cancelled = !slot.shield && is_cancelled_inner(&guard.scopes);
+            Ok((slot.cancel_called, outer_cancelled))
+        } else if guard.scopes.iter().any(|s| s.entry_id == entry_id) {
+            Err(PyRuntimeError::new_err(format!(
+                "CancelScope entry_id {entry_id} exited out of LIFO order"
+            )))
+        } else {
+            Err(PyRuntimeError::new_err(format!(
                 "CancelScope entry_id {entry_id} not found on stack"
-            ))),
+            )))
         }
     }
 

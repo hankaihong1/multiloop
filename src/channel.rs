@@ -1,4 +1,5 @@
 use parking_lot::{Condvar, Mutex};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::types::PyWeakrefReference;
@@ -348,11 +349,14 @@ impl RawAsyncChannel {
 impl RawAsyncChannel {
     #[new]
     #[pyo3(signature = (maxsize = 0))]
-    pub fn new(maxsize: usize) -> Self {
-        Self {
+    pub fn new(maxsize: isize) -> PyResult<Self> {
+        if maxsize < 0 {
+            return Err(PyValueError::new_err("maxsize must be >= 0"));
+        }
+        Ok(Self {
             state: Arc::new(Mutex::new(ChannelState {
                 next_waiter_id: 1,
-                maxsize,
+                maxsize: maxsize as usize,
                 buffer: VecDeque::new(),
                 is_closed: false,
                 getters: VecDeque::new(),
@@ -361,7 +365,7 @@ impl RawAsyncChannel {
                 in_flight_getters: VecDeque::new(),
                 in_flight_putters: VecDeque::new(),
             })),
-        }
+        })
     }
 
     pub fn close(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<()> {

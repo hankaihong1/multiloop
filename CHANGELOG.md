@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-08
+
+### Breaking Changes
+- **Frozen Concurrency Semantics Contract (`docs/SEMANTICS.md`, `docs/SEMANTICS_ZH.md`)**: Established the six Global Concurrency Laws (`T1`–`T4` affinity tiers, Route 3 vs CPython `task.cancel()` boundary, ownership & zero dead-owner reaping, upfront timeout/parameter validation, side-effect-free observers, Law 6 lock ordering), eight-dimension per-primitive contracts across all 32 concurrency symbols, and explicit out-of-contract UB boundaries.
+- **Strict Ownership & Lifetime Boundaries (`src/multiloop/_sync.py`, `src/multiloop/rwlock.py`, `src/multiloop/_cancel.py`)**:
+  - Removed implicit `Lock` dead-owner reaping (`_owner_done_cb`, `_reap_same_loop_dead_owner`) and observer side effects (`locked`/`owner`); unguarded forgotten `release()` is explicit caller UB.
+  - Enforced `AsyncRWMutex` guard task-token verification and non-reusable guard `__aexit__` checks.
+  - Enforced single-use, task-bound, strict LIFO stack entry/exit checks on `CancelScope`.
+- **Bounded Accounting & View Isolation (`src/sync.rs`, `src/channel.rs`, `src/multiloop/_sync.py`, `src/multiloop/primitives.py`)**:
+  - Converged `Semaphore` onto single-mutex bounded `borrowed` accounting (`0 <= borrowed <= max_value`, `release()` on `borrowed == 0` raises `ValueError` atomically, `max_value >= 0`).
+  - Restricted `CapacityLimiter.total_tokens` strictly to integers `>= 1` (`TypeError`/`ValueError` on `bool`, floats, `<= 0`).
+  - Removed `close()`, `__aenter__()`, and `__aexit__()` from `ReceiveChannel` (strict read-only directional view; only `Channel` and `SendChannel` close channels).
+  - Removed `AsyncWaitGroup.wrap()` (incompatible with Go happens-before ordering; use `add(N)`-before-spawn or eager `track(coro)`).
+- **Structured Concurrency & Pool Entry Guards (`src/multiloop/_taskgroup.py`, `src/multiloop/pool.py`, `src/multiloop/primitives.py`)**:
+  - Bound `TaskHandle` physically to its owning `TaskGroup` event loop (`T3`; cross-loop/thread access raises `RuntimeError`).
+  - Disallowed `IDLE` pre-spawn and `EXITED_CLEAN` reuse on `TaskGroup`, removed soft-exit sibling/host cancellation when a child raises `asyncio.CancelledError`, and enforced single-call `TaskStatus.started()`.
+  - Enforced fail-fast `RuntimeError`/`TypeError`/`ValueError` guards: `EventLoopThreadPool.close()`/`abort()` from own worker loops, `submit()` on raw `asyncio.Future`, `submit_many(..., cancel_scope=...)` with `len > 1`, `Channel.send_sync()`/`recv_sync()` from running event loops, and `bool` / out-of-range checks across `Channel(maxsize)`, `Semaphore`, `Barrier`, `AsyncWaitGroup.add`, and `TaskGroup(max_concurrency=...)`.
+
+### Fixed
+- **Weak-Memory Dekker Barrier (`src/pool.rs`)**: Upgraded `NativeWorkerPool` idle-bitmap handoff (`mark_worker_idle`, `clear_worker_idle`, `claim_one_idle_worker`) to `SeqCst` ordering with an explicit `fence(Ordering::SeqCst)` Store-Load barrier to prevent lost wakeups on ARM64.
+- **Pool Startup & Shutdown Races (`src/multiloop/pool.py`)**: Added `_PoolState.STARTING`, worker teardown if `start()` is cancelled mid-boot, startup failure propagation to concurrent `start()` callers, and strict monotonic lifecycle transitions.
+- **Structured Drain, Outer Cancel & Lock Order (`src/multiloop/_taskgroup.py`, `src/multiloop/context.py`)**: Waited on worker-side coroutine `finally:` drain events in `TaskGroup(pool=pool)` mode instead of caller `Future.done()`; tracked `_enter_cancelling` baseline so outer `task.cancel()` is preserved cleanly; fixed Law 6 lock ordering and dropped `AsyncContext._lock` before cascading cancels or closing unsubmitted coroutines.
+- **Cancellation, Condition & Latch Hardening (`src/cancel.rs`, `src/sync.rs`, `src/channel.rs`, `src/multiloop/_cancel.py`, `src/multiloop/_sync.py`, `src/multiloop/primitives.py`)**: Rejected `float("-inf")` in `sleep()`, absorbed repeated cancellations in `wait_cancellable()` until child exit, dropped `CancelScope._lock` before Rust `set_shield()`, validated `Condition` lock type/ownership upfront with single-lock `min(n, waiters.len())` pop in `wake_n`, guaranteed non-`None` fallback exceptions on `AsyncOnce` exception-clone failures (plus safe `repr`), and validated `Channel` negative `maxsize` and timeouts before non-blocking fast paths.
+
+### Documentation
+- Merged `docs/CHOOSING*.md` into the `Primitive Selection` table in `docs/API*.md` and consolidated `docs/CONCURRENCY*.md` into Section 5 of `docs/SEMANTICS*.md`, streamlined `README*.md`, `AGENTS.md`, `CONTRIBUTING.md`, and `examples/README*.md`, removed redundant examples/prose, and kept strict EN/ZH mirror parity via `tests/test_docs.py`.
+
 ## [0.1.5] - 2026-11-22
 
 ### Fixed, Hardened & Changed

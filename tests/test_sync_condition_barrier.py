@@ -863,3 +863,77 @@ async def test_barrier_d1_arrival_order_across_multiple_generations() -> None:
         assert round_results[first_worker] == (0, True)
         assert round_results[second_worker] == (1, False)
         assert round_results[third_worker] == (2, False)
+
+
+@pytest.mark.asyncio
+async def test_condition_rejects_non_multiloop_lock() -> None:
+    """Condition.__init__ rejects non-multiloop.Lock objects upfront with TypeError."""
+    with pytest.raises(TypeError, match=r"multiloop\.Lock"):
+        Condition(asyncio.Lock())  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_condition_wait_for_unacquired_lock_raises_before_predicate() -> None:
+    """Condition.wait_for validates lock ownership upfront even if predicate would return True."""
+    cond = Condition()
+    predicate_called = False
+
+    def pred() -> bool:
+        nonlocal predicate_called
+        predicate_called = True
+        return True
+
+    with pytest.raises(RuntimeError, match="un-acquired lock"):
+        await cond.wait_for(pred)
+    assert predicate_called is False
+
+
+@pytest.mark.asyncio
+async def test_condition_notify_n_does_not_double_wake_reentering_waiter() -> None:
+    """notify(n) pops at most n pre-existing waiters and never wakes one fast-reentering waiter twice."""
+    cond = Condition()
+    wakes_a = 0
+    wakes_b = 0
+
+    async def waiter_a() -> None:
+        nonlocal wakes_a
+        async with cond:
+            await cond.wait()
+            wakes_a += 1
+            # Re-enter wait() immediately once notified; must NOT be woken a second time by the same notify(2)
+            await cond.wait()
+            wakes_a += 1
+
+    async def waiter_b() -> None:
+        nonlocal wakes_b
+        async with cond:
+            await cond.wait()
+            wakes_b += 1
+
+    ta = asyncio.create_task(waiter_a())
+    tb = asyncio.create_task(waiter_b())
+    await wait_all_tasks_blocked()
+
+    cond.notify(2)
+    await asyncio.sleep(0.03)
+    assert wakes_a == 1
+    assert wakes_b == 1
+
+    cond.notify(1)
+    await asyncio.gather(ta, tb)
+    assert wakes_a == 2
+    assert wakes_b == 1
+
+
+def test_barrier_constructor_rejects_bool_float_and_non_positive() -> None:
+    """Barrier(parties) rejects booleans/non-ints with TypeError and <= 0 with ValueError."""
+    with pytest.raises(TypeError, match="parties must be an integer"):
+        Barrier(True)
+    with pytest.raises(TypeError, match="parties must be an integer"):
+        Barrier(False)
+    with pytest.raises(TypeError, match="parties must be an integer"):
+        Barrier(2.5)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        Barrier(0)
+    with pytest.raises(ValueError):
+        Barrier(-1)

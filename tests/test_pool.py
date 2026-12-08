@@ -1584,3 +1584,212 @@ def test_join_threads_sync_shared_deadline() -> None:
         release.set()
         for t in threads:
             t.join(timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_pool_start_cancelled_cleans_up_worker_threads() -> None:
+    """Cancelling EventLoopThreadPool.start() mid-boot cleans up worker threads and sets CLOSED."""
+    worker_booting = threading.Event()
+    gate = threading.Event()
+    created_count = 0
+
+    def slow_worker_loop_factory() -> asyncio.AbstractEventLoop:
+        nonlocal created_count
+        loop = asyncio.new_event_loop()
+        created_count += 1
+        if created_count == 2:
+            orig_set_handler = loop.set_exception_handler
+
+            def gated_set_handler(handler: Any) -> None:
+                worker_booting.set()
+                gate.wait(timeout=5.0)
+                orig_set_handler(handler)
+
+            loop.set_exception_handler = gated_set_handler  # type: ignore[method-assign]
+        return loop
+
+    pool = EventLoopThreadPool(num_threads=2, loop_factory=slow_worker_loop_factory)
+    before_threads = set(threading.enumerate())
+
+    start_task = asyncio.create_task(pool.start())
+    await asyncio.to_thread(worker_booting.wait, 2.0)
+    assert pool.is_running is False
+    start_task.cancel()
+    await asyncio.sleep(0)
+    gate.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(start_task, timeout=3.0)
+
+    assert pool.is_running is False
+    with pytest.raises(ThreadPoolClosedError):
+        pool.submit(lambda: 1)
+
+    for _ in range(20):
+        extra = [
+            t
+            for t in threading.enumerate()
+            if t not in before_threads and t.is_alive() and t.name.startswith("EventLoopThread-")
+        ]
+        if not extra:
+            break
+        await asyncio.sleep(0.02)
+    assert not [
+        t
+        for t in threading.enumerate()
+        if t not in before_threads and t.is_alive() and t.name.startswith("EventLoopThread-")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_pool_start_failure_propagates_to_concurrent_start_waiter() -> None:
+    """Concurrent start() waiter must receive startup error instead of returning silently."""
+    worker_booting = threading.Event()
+    release_workers = threading.Event()
+    call_count = 0
+
+    def failing_worker_factory() -> asyncio.AbstractEventLoop:
+        nonlocal call_count
+        loop = asyncio.new_event_loop()
+        idx = call_count
+        call_count += 1
+        orig_set_handler = loop.set_exception_handler
+        if idx == 0:
+
+            def w0_handler(handler: Any) -> None:
+                release_workers.wait(timeout=5.0)
+                orig_set_handler(handler)
+
+            loop.set_exception_handler = w0_handler  # type: ignore[method-assign]
+        else:
+
+            def w1_failing_handler(_handler: Any) -> None:
+                worker_booting.set()
+                release_workers.wait(timeout=5.0)
+                raise OSError("simulated worker startup failure")
+
+            loop.set_exception_handler = w1_failing_handler  # type: ignore[method-assign]
+        return loop
+
+    pool = EventLoopThreadPool(num_threads=2, loop_factory=failing_worker_factory)
+    before_threads = set(threading.enumerate())
+
+    t1 = asyncio.create_task(pool.start())
+    await asyncio.to_thread(worker_booting.wait, 2.0)
+    t2 = asyncio.create_task(pool.start())
+    await asyncio.sleep(0.01)
+    release_workers.set()
+
+    res = await asyncio.gather(t1, t2, return_exceptions=True)
+    assert isinstance(res[0], OSError)
+    assert isinstance(res[1], OSError)
+    assert pool.is_running is False
+    for _ in range(20):
+        extra = [
+            t
+            for t in threading.enumerate()
+            if t not in before_threads and t.is_alive() and t.name.startswith("EventLoopThread-")
+        ]
+        if not extra:
+            break
+        await asyncio.sleep(0.02)
+    assert not [
+        t
+        for t in threading.enumerate()
+        if t not in before_threads and t.is_alive() and t.name.startswith("EventLoopThread-")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_pool_close_and_abort_from_worker_thread_raise_runtime_error() -> None:
+    """Calling close() or abort() from inside a pool worker thread fails fast with RuntimeError."""
+    async with EventLoopThreadPool(num_threads=2) as pool:
+
+        async def bad_close() -> None:
+            await pool.close()
+
+        async def bad_abort() -> None:
+            await pool.abort()
+
+        with pytest.raises(RuntimeError, match="worker thread"):
+            await pool.submit(bad_close)
+        with pytest.raises(RuntimeError, match="worker thread"):
+            await pool.submit(bad_abort)
+
+
+@pytest.mark.asyncio
+async def test_pool_submit_rejects_reused_or_entered_cancel_scope() -> None:
+    """pool.submit() rejects already-entered or reused CancelScopes."""
+    from multiloop import CancelScope
+
+    async def noop() -> int:
+        return 1
+
+    async with EventLoopThreadPool(num_threads=2) as pool:
+        entered_scope = CancelScope()
+        async with entered_scope:
+            with pytest.raises(RuntimeError, match="reused"):
+                pool.submit(noop, cancel_scope=entered_scope)
+
+        used_scope = CancelScope()
+        assert await pool.submit(noop, cancel_scope=used_scope) == 1
+        with pytest.raises(RuntimeError, match="reused"):
+            pool.submit(noop, cancel_scope=used_scope)
+
+
+@pytest.mark.asyncio
+async def test_async_context_task_group_cancelled_no_lock_inversion_and_chain_retention() -> None:
+    """AsyncContext.task_group() works when chained without intermediate ref and drops lock before cancelling."""
+    import gc
+
+    async with AsyncContext() as root:
+        tg = AsyncContext(parent=root).task_group()
+        gc.collect()
+        with pytest.raises(asyncio.CancelledError):
+            async with tg:
+                assert tg._context_ref is not None
+                root.cancel()
+        assert tg._context_ref is None
+
+
+@pytest.mark.asyncio
+async def test_async_context_submit_rejects_cancel_scope_kwarg_and_closes_coro() -> None:
+    """AsyncContext.submit() rejects cancel_scope= cleanly and closes coroutine objects."""
+    from multiloop import CancelScope
+
+    async def _sample() -> int:
+        return 99
+
+    async with EventLoopThreadPool(num_threads=1) as pool, AsyncContext() as ctx:
+        coro = _sample()
+        with pytest.raises(TypeError, match="cancel_scope"):
+            ctx.submit(pool, coro, cancel_scope=CancelScope())
+        assert coro.cr_frame is None
+
+
+@pytest.mark.asyncio
+async def test_pool_loop_factory_failure_transitions_closed_and_closes_loops() -> None:
+    """Failure inside loop_factory() closes previously created loops and marks pool CLOSED."""
+    created_loops: list[asyncio.AbstractEventLoop] = []
+    call_count = 0
+
+    def flaky_factory() -> asyncio.AbstractEventLoop:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            loop = asyncio.new_event_loop()
+            created_loops.append(loop)
+            return loop
+        raise OSError("factory boom")
+
+    pool = EventLoopThreadPool(num_threads=2, loop_factory=flaky_factory)
+    with pytest.raises(OSError, match="factory boom"):
+        await pool.start()
+
+    assert len(created_loops) == 1
+    assert created_loops[0].is_closed()
+    assert pool.is_running is False
+    with pytest.raises(ThreadPoolClosedError):
+        await pool.start()
+    with pytest.raises(ThreadPoolClosedError):
+        pool.submit(lambda: 1)

@@ -91,19 +91,45 @@ _RawAsyncWaitGroup: type[_WaitGroupProtocol] | None = _try_import_rust_class(
 )
 
 
+def _validate_timeout(timeout: float | None) -> float | None:
+    if timeout is None:
+        return None
+    val = float(timeout)
+    if math.isnan(val) or val == float("-inf"):
+        raise ValueError("timeout must not be NaN or negative infinity")
+    return val
+
+
+def _forbid_running_event_loop(method: str) -> None:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    raise RuntimeError(
+        f"{method}() cannot be called from a running event loop thread; "
+        "use async send()/recv() or try_send()/try_recv() instead"
+    )
+
+
 class Channel:
     """High-performance cross-thread channel backed by native Rust state machines.
 
     Eliminates Python-level lock contention by delegating buffer queueing, FIFO waiting
     state machines, double-checked locking, and cross-thread wakeups directly to the Rust core.
 
-    :param maxsize: Maximum buffer capacity. 0 indicates an unbounded channel.
+    :param maxsize: Maximum buffer capacity. 0 indicates an unbounded channel; must be >= 0.
     """
 
     __slots__ = ("__weakref__", "_inner", "_maxsize")
 
     def __init__(self, maxsize: int = 0) -> None:
-        self._maxsize = max(0, int(maxsize))
+        if isinstance(maxsize, bool):
+            raise TypeError("maxsize must be an integer >= 0")
+        if not isinstance(maxsize, int):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise TypeError("maxsize must be an integer >= 0")
+        if maxsize < 0:
+            raise ValueError("maxsize must be >= 0")
+        self._maxsize = maxsize
         if _RustRawAsyncChannel is None:
             raise RuntimeError("_multiloop_core Rust extension is not compiled.")
         self._inner: Any = _RustRawAsyncChannel(self._maxsize)
@@ -165,17 +191,20 @@ class Channel:
         :param timeout: Optional maximum seconds to wait before raising TimeoutError.
         :raises ChannelClosedError: If the channel is closed.
         :raises TimeoutError: If timeout expires before buffer space becomes available.
+        :raises ValueError: If *timeout* is NaN or negative infinity.
         """
+        validated_timeout = _validate_timeout(timeout)
         _check_not_cancelled()
         if self._inner.try_send(item):
             return
-        if timeout is not None:
-            if timeout <= 0:
+        if validated_timeout is not None:
+            if validated_timeout <= 0:
                 raise TimeoutError("Channel send timed out")
-            async with fail_after(timeout):
-                await self._send_impl(item)
-        else:
-            await self._send_impl(item)
+            if not math.isinf(validated_timeout):
+                async with fail_after(validated_timeout):
+                    await self._send_impl(item)
+                return
+        await self._send_impl(item)
 
     async def _send_impl(self, item: Any) -> None:
         _check_not_cancelled()
@@ -207,7 +236,9 @@ class Channel:
         :param timeout: Maximum seconds to block before raising TimeoutError.
         :raises TimeoutError: If timeout expired before buffer space became available.
         :raises ChannelClosedError: If the channel is closed.
+        :raises RuntimeError: If called from a running event loop thread.
         """
+        _forbid_running_event_loop("send_sync")
         self._inner.send_sync(item, timeout)
 
     async def recv(self, timeout: float | None = None) -> Any:
@@ -217,17 +248,20 @@ class Channel:
         :returns: The received item.
         :raises ChannelClosedError: If the channel is closed and empty.
         :raises TimeoutError: If timeout expires before an item is received.
+        :raises ValueError: If *timeout* is NaN or negative infinity.
         """
+        validated_timeout = _validate_timeout(timeout)
         _check_not_cancelled()
         try:
             return self._inner.try_recv()
         except WouldBlock:
             pass
-        if timeout is not None:
-            if timeout <= 0:
+        if validated_timeout is not None:
+            if validated_timeout <= 0:
                 raise TimeoutError("Channel recv timed out")
-            async with fail_after(timeout):
-                return await self._recv_impl()
+            if not math.isinf(validated_timeout):
+                async with fail_after(validated_timeout):
+                    return await self._recv_impl()
         return await self._recv_impl()
 
     def recv_sync(self, timeout: float | None = None) -> Any:
@@ -237,7 +271,9 @@ class Channel:
         :returns: The dequeued item.
         :raises TimeoutError: If timeout expired before an item became available.
         :raises ChannelClosedError: If the channel is closed and drained.
+        :raises RuntimeError: If called from a running event loop thread.
         """
+        _forbid_running_event_loop("recv_sync")
         return self._inner.recv_sync(timeout)
 
     async def _recv_impl(self) -> Any:
@@ -377,10 +413,6 @@ class ReceiveChannel:
         """Non-blocking receive."""
         return self._ch.try_recv()
 
-    def close(self) -> None:
-        """Close the underlying channel."""
-        self._ch.close()
-
     @property
     def is_closed(self) -> bool:
         """Return True if the underlying channel is closed."""
@@ -421,17 +453,6 @@ class ReceiveChannel:
         except ChannelClosedError:
             raise StopAsyncIteration from None
 
-    async def __aenter__(self) -> Self:
-        return self
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
-    ) -> None:
-        self.close()
-
 
 _UNSET: Any = object()
 
@@ -447,14 +468,24 @@ async def select_channel(
     :param timeout: Maximum seconds to wait.
     :param default: Optional non-blocking default fallback value.
     :returns: A tuple ``(channel, received_value)``, or ``default`` if non-blocking and empty.
-    :raises ValueError: If no channels are passed.
+    :raises ValueError: If no channels are passed, duplicate channels are passed,
+                        both ``timeout`` and ``default`` are given, or ``timeout`` is invalid.
     :raises TimeoutError: If the operation times out.
     :raises ChannelClosedError: If all monitored channels are closed and drained.
     """
     if not channels:
         raise ValueError("select_channel requires at least one channel")
-    if timeout is not None and (math.isnan(timeout) or timeout == float("-inf")):
-        raise ValueError("timeout must not be NaN or negative infinity")
+    if timeout is not None and default is not _UNSET:
+        raise ValueError("Cannot specify both timeout and default in select_channel()")
+    timeout = _validate_timeout(timeout)
+
+    seen_ids: set[int] = set()
+    for ch in channels:
+        raw_obj = ch._ch if isinstance(ch, ReceiveChannel) else ch
+        obj_id = id(raw_obj)
+        if obj_id in seen_ids:
+            raise ValueError("Duplicate channels are not allowed in select_channel()")
+        seen_ids.add(obj_id)
 
     _check_not_cancelled()
     loop = asyncio.get_running_loop()
@@ -658,8 +689,13 @@ class AsyncWaitGroup:
         """Adjust the internal task counter by ``delta``.
 
         :param delta: Integer delta to add (can be negative, but counter must not drop below zero).
+        :raises TypeError: If ``delta`` is a boolean or not an integer.
         :raises RuntimeError: If delta would drive the counter below zero.
         """
+        if isinstance(delta, bool):
+            raise TypeError("delta must be an integer")
+        if not isinstance(delta, int):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise TypeError("delta must be an integer")
         self._inner.add(delta)
 
     def done(self) -> None:
@@ -672,28 +708,6 @@ class AsyncWaitGroup:
     def holding(self) -> AbstractAsyncContextManager[None]:
         """RAII async context manager that increments counter on enter and decrements on exit."""
         return _WaitGroupHoldingGuard(self)
-
-    def wrap(self, fn: Callable[..., Any]) -> Callable[..., Any]:
-        """Wrap a callable to automatically track execution inside the waitgroup.
-
-        :param fn: Synchronous or asynchronous callable to wrap.
-        :returns: Wrapped callable that decrements counter upon completion.
-        :raises TypeError: If fn is not callable.
-        """
-        if not callable(fn):
-            raise TypeError(f"Expected callable, got {type(fn).__name__}")
-
-        async def _wrapped(*args: Any, **kwargs: Any) -> Any:
-            self.add(1)
-            try:
-                res = fn(*args, **kwargs)
-                if asyncio.iscoroutine(res) or asyncio.isfuture(res):
-                    return await res
-                return res
-            finally:
-                self.done()
-
-        return _wrapped
 
     def track(self, coro: Any) -> Any:
         """Wrap a coroutine or callable with leak-safe happens-before tracking.
@@ -818,17 +832,20 @@ def _clone_exception(
                 attr_name = f"_{base.__name__.lstrip('_')}{slot}" if slot.startswith("__") else slot
                 try:
                     val = getattr(exc, attr_name)
-                except AttributeError:
+                except BaseException:
                     continue
                 try:
                     setattr(cloned, attr_name, val)
-                except Exception:
+                except BaseException:
                     pass
 
-    src_dict: dict[str, Any] | None = getattr(exc, "__dict__", None)
-    dst_dict: dict[str, Any] | None = getattr(cloned, "__dict__", None)
-    if isinstance(src_dict, dict) and isinstance(dst_dict, dict):
-        dst_dict.update(src_dict)
+    try:
+        src_dict: dict[str, Any] | None = getattr(exc, "__dict__", None)
+        dst_dict: dict[str, Any] | None = getattr(cloned, "__dict__", None)
+        if isinstance(src_dict, dict) and isinstance(dst_dict, dict):
+            dst_dict.update(src_dict)
+    except BaseException:
+        pass
 
     notes: list[str] | None = getattr(exc, "__notes__", None)
     if isinstance(notes, list):
@@ -923,20 +940,33 @@ class AsyncOnce:
 
         res: Any = None
         exc_to_store: BaseException | None = None
+        failed = False
         try:
             res = fn(*args, **kwargs)
             if asyncio.iscoroutine(res) or asyncio.isfuture(res):
                 res = await res
         except BaseException as e:
+            failed = True
             res = None
-            if isinstance(e, asyncio.CancelledError):
-                wrapped = RuntimeError("AsyncOnce execution was cancelled")
-                wrapped.__cause__ = _clone_exception(e)
-                exc_to_store = wrapped
-            else:
-                exc_to_store = _clone_exception(e)
+            try:
+                if isinstance(e, asyncio.CancelledError):
+                    wrapped = RuntimeError("AsyncOnce execution was cancelled")
+                    wrapped.__cause__ = _clone_exception(e)
+                    exc_to_store = wrapped
+                else:
+                    exc_to_store = _clone_exception(e)
+            except BaseException:
+                try:
+                    detail = repr(e)
+                except BaseException:
+                    detail = "<unprintable>"
+                exc_to_store = RuntimeError(
+                    f"AsyncOnce execution failed: {type(e).__name__}: {detail}"
+                )
             raise
         finally:
+            if failed and exc_to_store is None:
+                exc_to_store = RuntimeError("AsyncOnce execution failed")
             self._raw.complete(res, exc_to_store)
             del self, fn, args, kwargs
 

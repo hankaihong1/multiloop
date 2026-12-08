@@ -139,25 +139,26 @@ async def test_lock_cancel_while_waiting():
 
 
 @pytest.mark.asyncio
-async def test_lock_owner_death_breaker():
-    """If owner task crashes, next acquirer seizes the lock."""
+async def test_lock_dead_owner_is_not_auto_reaped() -> None:
+    """v0.2.0: forgotten release is caller UB; dead owner is never auto-reaped."""
     lock = Lock()
 
-    async def crash_owner():
+    async def crash_owner() -> None:
         await lock.acquire()
-        # Simulate a crash: the coroutine raises, task becomes done.
         raise RuntimeError("boom")
 
     task = asyncio.create_task(crash_owner())
     with pytest.raises(RuntimeError, match="boom"):
         await task
 
-    # The lock's _owner still points to the crashed (done) task.
-    # Next acquire should trigger the owner-death breaker.
-    await lock.acquire()
-    assert lock.locked
-    assert lock.owner is asyncio.current_task()
-    lock.release()
+    assert lock.locked is True
+    assert lock.owner is task
+    assert lock.try_acquire() is False
+
+    # Manually releasing via the owning token is forbidden from another task
+    with pytest.raises(RuntimeError):
+        lock.release()
+    assert lock.locked is True
 
 
 @pytest.mark.asyncio
@@ -497,44 +498,51 @@ async def test_lock_release_tolerates_closed_loop_waiter() -> None:
 
 
 @pytest.mark.asyncio
-async def test_lock_dead_owner_fifo_recovery() -> None:
-    """Lock dead-owner recovery wakes FIFO waiters in order instead of barging."""
+async def test_lock_observers_are_side_effect_free() -> None:
+    """v0.2.0: lock.locked and lock.owner never invoke .done(), mutate state, or wake waiters."""
     lock = Lock()
-    order: list[str] = []
-    acquired = asyncio.Event()
-    exit_without_release = asyncio.Event()
+    waiter_acquired = asyncio.Event()
 
-    async def doomed_owner() -> None:
+    class _WeakOwner:
+        __slots__ = ("__weakref__",)
+
+        def done(self) -> bool:
+            raise AssertionError("owner() must not invoke .done()")
+
+    owner_obj: _WeakOwner | None = _WeakOwner()
+    assert owner_obj is not None
+    owner_ref = weakref.ref(owner_obj)
+    assert lock._raw.try_acquire(1 << 60, owner_ref) is True
+
+    async def waiter() -> None:
         await lock.acquire()
-        acquired.set()
-        await exit_without_release.wait()
-
-    doomed = asyncio.create_task(doomed_owner())
-    await acquired.wait()
-    assert lock.locked
-
-    async def waiter_1() -> None:
-        await lock.acquire()
-        order.append("waiter_1")
+        waiter_acquired.set()
         lock.release()
 
-    t_waiter = asyncio.create_task(waiter_1())
+    w_task = asyncio.create_task(waiter())
     await wait_all_tasks_blocked()
+    assert lock._raw.waiter_count() == 1
 
-    async def new_caller() -> None:
-        await lock.acquire()
-        order.append("new_caller")
-        lock.release()
+    # Reading owner while alive must not call .done()
+    assert lock.owner is owner_obj
+    assert lock.locked is True
 
-    t_caller = asyncio.create_task(new_caller())
-    await wait_all_tasks_blocked()
+    del owner_obj
+    gc.collect()
+    assert owner_ref() is None
 
-    exit_without_release.set()
-    await doomed
-    await asyncio.gather(t_waiter, t_caller)
+    # After GC, observers remain pure read-only and do NOT auto-reap or wake queued waiters
+    assert lock.locked is True
+    assert lock.owner is None
+    assert lock.try_acquire() is False
+    await asyncio.sleep(0.01)
+    assert not waiter_acquired.is_set()
 
-    assert order == ["waiter_1", "new_caller"], f"Expected FIFO order, got {order}"
-    assert not lock.locked
+    # Clean up via the owning token
+    lock._raw.release(1 << 60)
+    await asyncio.wait_for(w_task, timeout=1.0)
+    assert waiter_acquired.is_set()
+    assert lock.locked is False
 
 
 @pytest.mark.asyncio
@@ -582,61 +590,6 @@ async def test_lock_reentrant_cancel_no_ownership_theft() -> None:
 
 
 @pytest.mark.asyncio
-async def test_lock_abandoned_owner_gc_and_locked_state() -> None:
-    """D3a: exiting task holding Lock unlocks when waiters are empty and allows GC/re-acquire."""
-    lock = Lock()
-
-    async def abandoned_worker() -> None:
-        await lock.acquire()
-
-    task = asyncio.create_task(abandoned_worker())
-    task_ref = weakref.ref(task)
-    await task
-    await asyncio.sleep(0)
-    del task
-    gc.collect()
-
-    assert lock.locked is False
-    assert lock.owner is None
-    assert task_ref() is None
-    assert lock.try_acquire() is True
-    lock.release()
-    assert lock.locked is False
-
-    # Also verify dead-weakref reaping via locked() and owner() without calling .done()
-    class _WeakOwner:
-        __slots__ = ("__weakref__",)
-
-        def done(self) -> bool:
-            raise AssertionError("dead-weakref reap must not invoke .done()")
-
-    raw_owner_1: _WeakOwner | None = _WeakOwner()
-    assert raw_owner_1 is not None
-    raw_ref_1 = weakref.ref(raw_owner_1)
-    assert lock._raw.try_acquire(1 << 60, 1, raw_ref_1) is True
-    assert lock.locked is True
-    del raw_owner_1
-    gc.collect()
-    assert raw_ref_1() is None
-    assert lock.locked is False
-    assert lock.owner is None
-    assert lock.try_acquire() is True
-    lock.release()
-
-    raw_owner_2: _WeakOwner | None = _WeakOwner()
-    assert raw_owner_2 is not None
-    raw_ref_2 = weakref.ref(raw_owner_2)
-    assert lock._raw.try_acquire((1 << 60) + 1, 1, raw_ref_2) is True
-    del raw_owner_2
-    gc.collect()
-    assert raw_ref_2() is None
-    assert lock.owner is None
-    assert lock.locked is False
-    assert lock.try_acquire() is True
-    lock.release()
-
-
-@pytest.mark.asyncio
 async def test_lock_stale_ticket_cancel_idempotency() -> None:
     """Stale ticket_id cancellation must not release a Lock held by the same task."""
     task = asyncio.current_task()
@@ -667,9 +620,7 @@ async def test_lock_stale_ticket_cancel_idempotency() -> None:
         await held.wait()
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[None] = loop.create_future()
-        stale_ticket = lock._raw.acquire_or_register(
-            task_token, id(loop), weakref.ref(task), loop, fut
-        )
+        stale_ticket = lock._raw.acquire_or_register(task_token, weakref.ref(task), loop, fut)
         assert stale_ticket is not None
         release.set()
         await fut

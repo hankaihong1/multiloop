@@ -56,23 +56,12 @@ class Lock:
     on physically different OS threads and distinct event loops.
     """
 
-    __slots__ = ("__weakref__", "_owner_done_cb", "_raw")
+    __slots__ = ("__weakref__", "_raw")
 
     def __init__(self) -> None:
         if _RawAsyncLock is None:
             raise RuntimeError("_multiloop_core Rust extension is not compiled.")
-        raw = _RawAsyncLock()
-        self._raw = raw
-
-        def _on_owner_done(task: asyncio.Task[Any]) -> None:
-            raw.on_owner_task_done(_task_token(task))
-
-        self._owner_done_cb: Callable[[asyncio.Task[Any]], None] = _on_owner_done
-
-    def _reap_same_loop_dead_owner(self, loop_id: int) -> None:
-        owner = self._raw.check_owner_same_loop(loop_id)
-        if owner is not None and owner.done():
-            self._raw.on_owner_task_done(_task_token(owner))
+        self._raw = _RawAsyncLock()
 
     @property
     def locked(self) -> bool:
@@ -82,11 +71,7 @@ class Lock:
     @property
     def owner(self) -> asyncio.Task[Any] | None:
         """Return the owning asyncio task, or None if free."""
-        try:
-            loop_id: int | None = id(asyncio.get_running_loop())
-        except RuntimeError:
-            loop_id = None
-        return self._raw.owner(loop_id)  # type: ignore[no-any-return]
+        return self._raw.owner()  # type: ignore[no-any-return]
 
     async def acquire(self) -> None:
         """Acquire the lock, blocking in strict FIFO order until it becomes available.
@@ -103,19 +88,15 @@ class Lock:
 
         _check_not_cancelled()
         loop = asyncio.get_running_loop()
-        loop_id = id(loop)
-        self._reap_same_loop_dead_owner(loop_id)
         task_tok = _task_token(task)
         task_weak = weakref.ref(task)
 
-        if self._raw.try_acquire(task_tok, loop_id, task_weak):
-            task.add_done_callback(self._owner_done_cb)
+        if self._raw.try_acquire(task_tok, task_weak):
             return
 
         fut = loop.create_future()
-        ticket_id = self._raw.acquire_or_register(task_tok, loop_id, task_weak, loop, fut)
+        ticket_id = self._raw.acquire_or_register(task_tok, task_weak, loop, fut)
         if ticket_id is None:
-            task.add_done_callback(self._owner_done_cb)
             return
 
         try:
@@ -123,7 +104,6 @@ class Lock:
         except BaseException:
             self._raw.cancel_waiter(task_tok, ticket_id)
             raise
-        task.add_done_callback(self._owner_done_cb)
 
     def try_acquire(self) -> bool:
         """Attempt to acquire the lock immediately without blocking.
@@ -138,13 +118,8 @@ class Lock:
         if task is None:
             raise RuntimeError("try_acquire() must be called from an active asyncio task")
 
-        loop = asyncio.get_running_loop()
-        loop_id = id(loop)
-        self._reap_same_loop_dead_owner(loop_id)
-        acquired = bool(self._raw.try_acquire(_task_token(task), loop_id, weakref.ref(task)))
-        if acquired:
-            task.add_done_callback(self._owner_done_cb)
-        return acquired
+        asyncio.get_running_loop()
+        return bool(self._raw.try_acquire(_task_token(task), weakref.ref(task)))
 
     def release(self) -> None:
         """Release the lock, passing ownership to the next queued FIFO waiter.
@@ -159,7 +134,6 @@ class Lock:
             raise RuntimeError("release() must be called from an active asyncio task")
 
         self._raw.release(_task_token(task))
-        task.remove_done_callback(self._owner_done_cb)
 
     async def __aenter__(self) -> Self:
         await self.acquire()
@@ -194,6 +168,12 @@ class Semaphore:
     __slots__ = ("_raw",)
 
     def __init__(self, max_value: int) -> None:
+        if isinstance(max_value, bool):
+            raise TypeError("max_value must be an integer >= 0")
+        if not isinstance(max_value, int):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise TypeError("max_value must be an integer >= 0")
+        if max_value < 0:
+            raise ValueError("max_value must be >= 0")
         if _RawAsyncSemaphore is None:
             raise RuntimeError("_multiloop_core Rust extension is not compiled.")
         self._raw = _RawAsyncSemaphore(max_value)
@@ -268,22 +248,32 @@ class Semaphore:
 # ============================================================================
 
 
+def _validate_total_tokens(value: int) -> int:
+    if isinstance(value, bool):
+        raise TypeError("total_tokens must be an integer >= 1")
+    if not isinstance(value, int):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise TypeError("total_tokens must be an integer >= 1")
+    if value < 1:
+        raise ValueError("total_tokens must be >= 1")
+    return value
+
+
 class CapacityLimiter:
     """An async capacity limiter safe across event loops and OS threads under free-threading.
 
-    Maintains a dynamically resizable token budget (`total_tokens`). All token allocations,
+    Maintains a dynamically resizable integer token budget (`total_tokens`). All token allocations,
     borrowing counts, and waiter queues are protected by a single Rust `parking_lot::Mutex`,
     guaranteeing atomic updates under Python 3.14t multi-core parallelism.
 
-    :param total_tokens: Initial total capacity token budget. Must be > 0.
+    :param total_tokens: Initial total integer capacity token budget. Must be >= 1.
     """
 
     __slots__ = ("_raw",)
 
-    def __init__(self, total_tokens: float) -> None:
+    def __init__(self, total_tokens: int) -> None:
         if _RawAsyncCapacityLimiter is None:
             raise RuntimeError("_multiloop_core Rust extension is not compiled.")
-        self._raw = _RawAsyncCapacityLimiter(float(total_tokens))
+        self._raw = _RawAsyncCapacityLimiter(_validate_total_tokens(total_tokens))
 
     def __repr__(self) -> str:
         total, avail, borrowed = self.snapshot()
@@ -301,28 +291,28 @@ class CapacityLimiter:
         return max(0, int(total) - int(borrowed))
 
     @property
-    def total_tokens(self) -> float:
-        """Total token capacity budget."""
-        return float(self._raw.total_tokens())
+    def total_tokens(self) -> int:
+        """Total integer token capacity budget."""
+        return int(self._raw.total_tokens())
 
     @total_tokens.setter
-    def total_tokens(self, value: float) -> None:
-        self._raw.set_total_tokens(float(value))
+    def total_tokens(self, value: int) -> None:
+        self._raw.set_total_tokens(_validate_total_tokens(value))
 
     @property
-    def available_tokens(self) -> float:
-        """Currently available tokens."""
-        return float(self._raw.snapshot()[1])
+    def available_tokens(self) -> int:
+        """Currently available integer tokens (may be negative during shrink deficit)."""
+        return int(self._raw.snapshot()[1])
 
     @property
-    def borrowed_tokens(self) -> float:
-        """Currently borrowed tokens."""
-        return float(self._raw.snapshot()[2])
+    def borrowed_tokens(self) -> int:
+        """Currently borrowed integer tokens."""
+        return int(self._raw.snapshot()[2])
 
-    def snapshot(self) -> tuple[float, float, float]:
+    def snapshot(self) -> tuple[int, int, int]:
         """Return ``(total_tokens, available_tokens, borrowed_tokens)`` atomically."""
         t, a, b = self._raw.snapshot()
-        return (float(t), float(a), float(b))
+        return (int(t), int(a), int(b))
 
     async def acquire(self) -> None:
         """Acquire one token, blocking if current borrowed count has reached capacity."""
@@ -436,7 +426,12 @@ class Condition:
     def __init__(self, lock: Lock | None = None) -> None:
         if _RawAsyncCondition is None:
             raise RuntimeError("_multiloop_core Rust extension is not compiled.")
-        self._lock = lock if lock is not None else Lock()
+        if lock is None:
+            self._lock = Lock()
+        elif not isinstance(lock, Lock):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise TypeError(f"lock must be a multiloop.Lock instance, got {type(lock).__name__}")
+        else:
+            self._lock = lock
         self._raw = _RawAsyncCondition()
 
     # -- context-manager support (delegates to the underlying Lock) ---------
@@ -520,6 +515,13 @@ class Condition:
         :param predicate: Synchronous or asynchronous callable returning a boolean or truthy value.
         :returns: The truthy value returned by ``predicate``.
         """
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:
+            task = None
+        if task is None or not self._lock.locked or self._lock.owner is not task:
+            raise RuntimeError("cannot wait_for on un-acquired lock")
+
         while True:
             result = predicate()
             if asyncio.iscoroutine(result) or asyncio.isfuture(result):
@@ -593,6 +595,12 @@ class Barrier:
     __slots__ = ("_raw",)
 
     def __init__(self, parties: int) -> None:
+        if isinstance(parties, bool):
+            raise TypeError("parties must be an integer >= 1")
+        if not isinstance(parties, int):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise TypeError("parties must be an integer >= 1")
+        if parties < 1:
+            raise ValueError("parties must be >= 1")
         if _RawAsyncBarrier is None:
             raise RuntimeError("_multiloop_core Rust extension is not compiled.")
         self._raw = _RawAsyncBarrier(parties)

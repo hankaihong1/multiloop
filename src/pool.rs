@@ -3,7 +3,7 @@ use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::errors::pool_closed_err;
@@ -80,7 +80,7 @@ impl NativeWorkerPool {
         if index < self.local_receivers.len() {
             let word = index >> 6;
             let bit = 1u64 << (index & 63);
-            self.idle_mask[word].fetch_or(bit, Ordering::Release);
+            self.idle_mask[word].fetch_or(bit, Ordering::SeqCst);
         }
     }
 
@@ -88,14 +88,17 @@ impl NativeWorkerPool {
         if index < self.local_receivers.len() {
             let word = index >> 6;
             let bit = 1u64 << (index & 63);
-            self.idle_mask[word].fetch_and(!bit, Ordering::Release);
+            self.idle_mask[word].fetch_and(!bit, Ordering::SeqCst);
         }
     }
 
     pub fn claim_one_idle_worker(&self) -> Option<usize> {
+        // Formal Dekker Store-Load barrier: order preceding queue push (Release) strictly before
+        // reading idle_mask so a worker storing idle (SeqCst) -> checking queue cannot miss us.
+        fence(Ordering::SeqCst);
         let num_workers = self.local_receivers.len();
         for (word_idx, atom) in self.idle_mask.iter().enumerate() {
-            let mut cur = atom.load(Ordering::Acquire);
+            let mut cur = atom.load(Ordering::SeqCst);
             while cur != 0 {
                 let tz = cur.trailing_zeros() as usize;
                 let idx = (word_idx << 6) + tz;
@@ -103,8 +106,7 @@ impl NativeWorkerPool {
                     break;
                 }
                 let cleared = cur & !(1u64 << tz);
-                match atom.compare_exchange_weak(cur, cleared, Ordering::AcqRel, Ordering::Acquire)
-                {
+                match atom.compare_exchange_weak(cur, cleared, Ordering::SeqCst, Ordering::SeqCst) {
                     Ok(_) => return Some(idx),
                     Err(actual) => cur = actual,
                 }

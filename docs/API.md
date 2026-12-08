@@ -2,320 +2,44 @@
 
 **[中文版 (Chinese)](API_ZH.md)**
 
-Complete API documentation for `multiloop`: a multi-event-loop engine and concurrency toolkit for Python 3.14t (free-threaded / no-GIL).
+Complete API reference for `multiloop` (`v0.2.0`): a multi-event-loop engine and Go-style concurrency toolkit for Python 3.14t (free-threaded / no-GIL).
+
+- Normative concurrency contract & Undefined Behavior (UB) boundaries: [SEMANTICS.md](SEMANTICS.md)
+- Standalone runnable scripts: [examples/README.md](../examples/README.md)
 
 ---
 
-## 📋 Table of Contents
+## Table of Contents
 
-- [Quick Examples](#quick-examples)
+- [Primitive Selection](#primitive-selection)
 - [Core Engine](#core-engine)
-  - [`EventLoopThreadPool`](#eventloopthreadpool)
-  - [`PoolOptions`](#pooloptions)
 - [Top-Level Functions](#top-level-functions)
-  - [`create_pool`](#create_pool)
-  - [`run_in_pool`](#run_in_pool)
-  - [`checkpoint`](#checkpoint)
-  - [`sleep`](#sleep)
-  - [`wait_cancellable`](#wait_cancellable)
-  - [`fail_after`](#fail_after)
-  - [`move_on_after`](#move_on_after)
-  - [`fail_at`](#fail_at)
-  - [`move_on_at`](#move_on_at)
-  - [`current_effective_deadline`](#current_effective_deadline)
-  - [`get_logger`](#get_logger)
-  - [`set_log_level`](#set_log_level)
 - [Golang-Style Channels & Multiplexing](#golang-style-channels--multiplexing)
-  - [`Channel`](#channel)
-  - [`select_channel`](#select_channel)
 - [Task Management](#task-management)
-  - [`TaskGroup`](#taskgroup)
-  - [`TaskHandle`](#taskhandle)
-  - [`TaskState`](#taskstate)
-  - [`TaskStatus`](#taskstatus)
-  - [`CancelScope`](#cancelscope)
 - [Synchronization & Control Primitives](#synchronization--control-primitives)
-  - [`Lock`](#lock)
-  - [`Semaphore`](#semaphore)
-  - [`CapacityLimiter`](#capacitylimiter)
-  - [`Event`](#event)
-  - [`Condition`](#condition)
-  - [`Barrier`](#barrier)
-  - [`AsyncContext`](#asynccontext)
-  - [`AsyncWaitGroup`](#asyncwaitgroup)
-  - [`AsyncOnce`](#asynconce)
-  - [`AsyncRWMutex`](#asyncrwmutex)
 - [Exceptions](#exceptions)
-  - [`MultiloopError`](#multilooperror)
-  - [`ChannelClosedError`](#channelclosederror)
-  - [`ThreadPoolClosedError`](#threadpoolclosederror)
-  - [`TimeoutError`](#timeouterror)
-  - [`WouldBlock`](#wouldblock)
 
 ---
 
-## Quick Examples
-
-Copy-paste runnable snippets. Each example is self-contained: it imports `multiloop`, defines an `async def main()`, and runs it with `asyncio.run(main())`. Simulated work uses `asyncio.sleep` (or `multiloop.sleep` inside `CancelScope`, `TaskGroup`, and `AsyncContext` tasks).
-
-### 1. `EventLoopThreadPool` + `submit`
-
-```python
-import asyncio
-import multiloop
-
-
-async def heavy_task(x: int) -> int:
-    await asyncio.sleep(0.01)  # simulated work
-    return x * 2
-
-
-async def main():
-    async with multiloop.EventLoopThreadPool(num_threads=2) as pool:
-        fut1 = pool.submit(heavy_task, 21)
-        fut2 = pool.submit(heavy_task, 21, pin_to=0)  # pinned to worker 0
-        results = await asyncio.gather(fut1, fut2)
-        print(results)  # [42, 42]
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
-```
-
-### 2. `Channel` send/recv
-
-```python
-import asyncio
-import multiloop
-
-
-async def main():
-    ch = multiloop.Channel()
-
-    async def producer():
-        for i in range(3):
-            await ch.send(i)
-        ch.close()  # signal end of stream
-
-    asyncio.create_task(producer())
-    async for item in ch:  # terminates when closed & empty
-        print("got", item)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
-```
-
-### 3. `select_channel`
-
-```python
-import asyncio
-import multiloop
-
-
-async def main():
-    ch1 = multiloop.Channel()
-    ch2 = multiloop.Channel()
-
-    async def feeder():
-        await asyncio.sleep(0.01)
-        await ch2.send("data from ch2")
-        ch2.close()
-
-    asyncio.create_task(feeder())
-    selected, val = await multiloop.select_channel(ch1, ch2, timeout=2.0)
-    print(f"selected: {val}")  # ("data from ch2") from ch2
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
-```
-
-### 4. `AsyncContext` cancel
-
-```python
-import asyncio
-import multiloop
-
-
-async def main():
-    async with multiloop.EventLoopThreadPool(num_threads=2) as pool:
-        ctx = multiloop.AsyncContext()
-
-        async def slow_work():
-            try:
-                await multiloop.sleep(10)
-            except asyncio.CancelledError:
-                # cleanup if needed, then let cancellation propagate
-                raise
-
-        fut = ctx.submit(pool, slow_work)
-        await asyncio.sleep(0.01)  # let slow_work start on the pool
-        ctx.cancel()  # cascades cancellation to the pool task
-        try:
-            await fut
-        except asyncio.CancelledError:
-            print("task cancelled")  # "task cancelled"
-        print("ctx cancelled:", ctx.is_cancelled)  # True
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
-```
-
-### 5. `AsyncWaitGroup`
-
-```python
-import asyncio
-import multiloop
-
-
-async def worker(wg: multiloop.AsyncWaitGroup, name: str):
-    await asyncio.sleep(0.01)
-    print(f"{name} done")
-    wg.done()
-
-
-async def main():
-    wg = multiloop.AsyncWaitGroup()
-    wg.add(2)
-    asyncio.create_task(worker(wg, "a"))
-    asyncio.create_task(worker(wg, "b"))
-    await wg.wait()  # blocks until both workers call done()
-    print("all workers finished")
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
-```
-
-### 6. `AsyncOnce`
-
-```python
-import asyncio
-import multiloop
-
-
-async def init_db() -> str:
-    await asyncio.sleep(0.01)  # simulated one-time setup
-    return "db ready"
-
-
-async def main():
-    once = multiloop.AsyncOnce()
-    r1 = await once.do(init_db)
-    r2 = await once.do(init_db)  # skipped: runs once
-    print(r1)  # "db ready"
-    print(r2)  # "db ready" (cached result)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
-```
-
-### 7. `AsyncRWMutex`
-
-```python
-import asyncio
-import multiloop
-
-
-async def main():
-    rw = multiloop.AsyncRWMutex()
-    data = {"value": 0}
-
-    async with rw.reader():  # concurrent readers allowed
-        await asyncio.sleep(0.01)
-        print("read:", data["value"])
-
-    async with rw.writer():  # exclusive writer
-        await asyncio.sleep(0.01)
-        data["value"] = 1
-        print("wrote:", data["value"])
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
-```
-
-### 8. `Lock`
-
-```python
-import asyncio
-import multiloop
-
-
-async def main():
-    lock = multiloop.Lock()
-    counter = 0
-
-    async def inc():
-        nonlocal counter
-        async with lock:
-            await asyncio.sleep(0.01)
-            counter += 1
-
-    await asyncio.gather(*(inc() for _ in range(5)))
-    print("counter:", counter)  # 5 (no lost updates)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
-```
-
-### 9. `TaskGroup`
-
-```python
-import asyncio
-import multiloop
-
-
-async def worker(name: str) -> str:
-    await multiloop.sleep(0.01)
-    return f"{name} done"
-
-
-async def main():
-    async with multiloop.TaskGroup() as tg:
-        h1 = tg.start_soon(worker, "a")
-        h2 = tg.start_soon(worker, "b")
-    # Both tasks are guaranteed finished here.
-    print(await h1, await h2)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
-```
-
-### 10. `CancelScope` with `fail_after` / `move_on_after`
-
-```python
-import asyncio
-import multiloop
-
-
-async def slow():
-    await multiloop.sleep(10)
-
-
-async def main():
-    # fail_after raises TimeoutError when the deadline expires.
-    try:
-        async with multiloop.fail_after(0.05):
-            await slow()
-    except multiloop.TimeoutError:
-        print("timed out with error")
-
-    # move_on_after exits silently when the deadline expires.
-    async with multiloop.move_on_after(0.05) as scope:
-        await slow()
-    if scope.cancelled_caught:
-        print("timed out silently")
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
-```
+## Primitive Selection
+
+| Scenario | Recommended API | Key Trait |
+|---|---|---|
+| Parallel execution across OS worker loops | `EventLoopThreadPool` / `create_pool()` / `run_in_pool()` | Lock-free global queue + work stealing (`pin_to` for worker affinity) |
+| Batch pool submission | `pool.submit_many()` / `TaskGroup(pool=pool)` | Batch dispatch; `TaskGroup` adds structured drain & exception aggregation |
+| Cross-thread Go-style message passing | `Channel` / `SendChannel` / `ReceiveChannel` (`ch.split()`) | Anti-barging FIFO in Rust; `ReceiveChannel` is strictly read-only |
+| Race multiple channels (`select`) | `select_channel(*channels, timeout=..., default=...)` | First ready wins; non-blocking with `default` |
+| Structured concurrency nursery | `TaskGroup` (`start_soon` / `start`, `TaskHandle`, `TaskState`, `TaskStatus`) | Exit barrier guarantees all local & pool children finished |
+| Cooperative task cancellation & deadlines | `CancelScope`, `fail_after`, `fail_at`, `move_on_after`, `move_on_at` | Pure Rust cancel stack (`sleep`, `wait_cancellable`, `checkpoint`, `current_effective_deadline`) |
+| Cascading cross-thread cancellation tree | `AsyncContext` | Tree cancellation for `submit()` and linked `TaskGroup`s |
+| Mutual exclusion / shared-read lock | `Lock` / `AsyncRWMutex` | Task-owned (`Lock` non-reentrant; `AsyncRWMutex` writer-preference) |
+| Bounded concurrency permits | `Semaphore` / `CapacityLimiter` | Strict FIFO; `CapacityLimiter` supports runtime integer resize & `snapshot()` |
+| One-shot sticky broadcast flag | `Event` | Single-shot (`set()` is irreversible; no `clear()`) |
+| Predicate condition signaling | `Condition` | Hold paired `Lock` around predicate & `wait()`; `notify()` needs no lock |
+| Cyclic N-party round synchronization | `Barrier` / `BarrierWaitResult` | Auto-resets per round; auto-breaks if a waiter cancels mid-round |
+| Group completion tracking | `AsyncWaitGroup` | Go `sync.WaitGroup` (`add()` happens-before `wait()`, `track()`, `holding()`) |
+| Exactly-once cached initialization | `AsyncOnce` | Single leader executes; cached value or cloned exception shared with followers |
+| Structured logging & errors | `get_logger`, `set_log_level`, `MultiloopError` hierarchy | `ChannelClosedError`, `ThreadPoolClosedError`, `TimeoutError`, `WouldBlock` |
 
 ---
 
@@ -323,9 +47,7 @@ if __name__ == "__main__":
 
 ### `EventLoopThreadPool`
 
-A multi-event-loop thread pool for CPython 3.14t. Each worker thread runs its own event loop. Tasks are pushed into a shared lock-free queue and pulled by idle workers (work-stealing model); wakeup notifications are dispatched round-robin across the worker loops.
-
-#### Constructor
+Multi-event-loop thread pool (`T2` control/submit; returned `asyncio.Future` is `T3`). Each worker OS thread runs an isolated `asyncio` event loop pulling from a shared lock-free `flume` queue with work stealing (or a dedicated local queue when `pin_to` is specified).
 
 ```text
 EventLoopThreadPool(
@@ -335,64 +57,27 @@ EventLoopThreadPool(
 )
 ```
 
-- **`num_threads`** (*int | None*): Number of physical worker threads to spawn. Defaults to `os.cpu_count() or 4`. Must be $\ge 1$.
-- **`loop_factory`** (*Callable | None*): Factory that creates each worker's event loop. Defaults to `asyncio.new_event_loop`.
-- **`options`** (*PoolOptions | None*): Optional settings that supply defaults for `num_threads` and `loop_factory`.
+- **`num_threads`** (*int | None*): Physical worker threads (`os.cpu_count() or 4` when omitted; must be $\ge 1$).
+- **`loop_factory`** (*Callable | None*): Per-worker event loop factory (defaults to `asyncio.new_event_loop`).
+- **`options`** (*PoolOptions | None*): Default `num_threads` and `loop_factory` container.
 
-#### Properties & Methods
-
-##### `is_running` -> `bool`
-Returns `True` if the pool is actively running worker loops.
-
-##### `async start()` -> `None`
-Starts all worker threads and their work-stealing queue dispatchers. Raises `ThreadPoolClosedError` if called after the pool has been closed or aborted.
-
-##### `async close(timeout: float | None = None)` -> `None`
-Gracefully stops all worker loops, drains pending tasks, and joins worker threads.
-
-Drain timeout is configurable: `close()` waits up to `timeout` seconds (defaults to 5.0 seconds when `None`; supports `None`, `+inf`, and bounded floats; `NaN` or `-inf` raises `ValueError`) for in-flight and queued tasks to finish, then force-stops every worker loop — tasks still running after the timeout are cancelled and are not guaranteed to complete. Concurrent `close()` and `abort()` callers are serialized and wait until teardown completes; once closed or aborted, the pool cannot be restarted (`start()` and `submit()` raise `ThreadPoolClosedError`).
-
-##### `async abort()` -> `None`
-Forcefully stops all worker loops without draining pending tasks. Queued but unexecuted work fails with `ThreadPoolClosedError`. Concurrent `close()` and `abort()` callers wait until teardown completes, and the pool cannot be restarted afterwards.
-
-##### `async wait_closed()` -> `None`
-Waits until the pool has been fully stopped. Returns immediately if the pool is not running.
-
-##### `submit(target: Callable[..., Any], *args: Any, pin_to: asyncio.AbstractEventLoop | int | None = None, cancel_scope: CancelScope | None = None, **kwargs: Any)` -> `asyncio.Future`
-Submits a coroutine function, coroutine object, or callable to the shared work queue. Workers pull tasks as they become idle. Returns an `asyncio.Future` that resolves with the task's result.
-
-- **`pin_to`**: Optionally pins the task to a specific worker loop (an `int` worker index or an `AbstractEventLoop` managed by the pool). When `None`, the task goes to the global shared queue.
-- **`cancel_scope`**: Optionally binds the task to a `CancelScope`; cancelled scopes cancel the returned future (`asyncio.CancelledError`) and interrupt `multiloop` wait points (`multiloop.sleep`, `Channel`, `Lock`, `wait_cancellable`, etc.).
-- **Raises**: `ThreadPoolClosedError` if the pool is closed, `ValueError` for an invalid `pin_to` index, `TypeError` if `target` is an `asyncio.Future` (raw futures are loop-bound) or if arguments are passed to a coroutine object.
-
-##### `submit_many(targets: Iterable[Callable[..., Any] | Any], cancel_scope: CancelScope | None = None)` -> `list[asyncio.Future]`
-Submits a batch of tasks to the shared global work queue in a single scheduling cycle, maximizing throughput across worker threads. Returns a list of `asyncio.Future` instances corresponding to each submitted task.
-
-- **`targets`**: An iterable of coroutine objects, coroutine functions, or callables.
-- **`cancel_scope`**: Optional `CancelScope` supported **only for single-target batches (`len <= 1`)**; because `CancelScope` is bound to a single task/stack, passing a non-`None` `cancel_scope` with more than one target closes all coroutine objects and raises `ValueError`.
-- **Raises**: `ThreadPoolClosedError` if the pool is closed, `ValueError` if `len(targets) > 1` with `cancel_scope is not None`.
-
-##### `get_metrics()` -> `dict[str, Any]`
-Returns a JSON-serializable dictionary containing health metrics:
-```json
-{
-  "is_running": true,
-  "thread_count": 4,
-  "completed_tasks": [120, 98, 131, 87],
-  "active_tasks": [1, 0, 2, 0]
-}
-```
-
-
-
-##### Context Manager
-Supports `async with EventLoopThreadPool(...) as pool:` for automatic startup (`start()`) and shutdown (`close()`).
+#### Methods & Properties
+- **`is_running` -> `bool`**: `True` only while the pool state is `RUNNING` (`False` during `STARTING`, `CLOSING`, `CLOSED`).
+- **`num_threads` -> `int`**: Configured worker count.
+- **`async start()` -> `None`**: Starts worker threads and dispatchers. Raises `ThreadPoolClosedError` if already closed/aborted.
+- **`async close(timeout: float | None = None)` -> `None`**: Stops accepting submissions, drains pending/active tasks up to `timeout` seconds (`None` defaults to `5.0`; `NaN` / `-inf` raise `ValueError`; `+inf` waits indefinitely), then stops loops. Raises `RuntimeError` if called from a pool worker thread. Once closed/aborted, a pool cannot be restarted.
+- **`async abort()` -> `None`**: Stops worker loops immediately without draining; unexecuted work fails with `ThreadPoolClosedError`. Raises `RuntimeError` if called from a pool worker thread.
+- **`async wait_closed()` -> `None`**: Suspends until shutdown completes (returns immediately if not running).
+- **`submit(target, *args, pin_to=None, cancel_scope=None, **kwargs)` -> `asyncio.Future`**: Submits a coroutine function, coroutine object, or sync callable. Captures `contextvars.copy_context()`. `pin_to` selects a worker index `[0, num_threads)` or pool loop. `cancel_scope` binds an unused `CancelScope` exclusively to the remote worker coroutine. Cancelling the returned `Future` does **not** cancel the remote task; use `CancelScope`, `TaskGroup(pool=pool)`, or `AsyncContext`. Raises `ThreadPoolClosedError`, `ValueError` (invalid `pin_to`), `TypeError` (raw `asyncio.Future` target or args passed to a coroutine object), or `RuntimeError` (reused/active `CancelScope`).
+- **`submit_many(targets, cancel_scope=None)` -> `list[asyncio.Future]`**: Batch-pushes targets to the global queue in one scheduling cycle. `cancel_scope` is allowed **only** when `len(targets) <= 1` (`ValueError` otherwise).
+- **`get_metrics()` -> `dict[str, Any]`**: Point-in-time snapshot with `is_running`, `thread_count`, `completed_tasks`, `active_tasks`, and queue counters.
+- **`async with EventLoopThreadPool(...) as pool:`**: Automatic `start()` on entry and `close()` on exit.
 
 ---
 
 ### `PoolOptions`
 
-A dataclass carrying configuration defaults for `EventLoopThreadPool`.
+Configuration dataclass for `EventLoopThreadPool`:
 
 ```text
 PoolOptions(
@@ -401,8 +86,7 @@ PoolOptions(
 )
 ```
 
-- **`num_threads`** (*int*): Number of worker threads. `0` means auto-detect via `os.cpu_count()`.
-- **`loop_factory`** (*Callable | None*): Event loop factory for worker threads.
+`num_threads=0` auto-detects via `os.cpu_count()`.
 
 ---
 
@@ -418,7 +102,7 @@ async def create_pool(
 ) -> EventLoopThreadPool
 ```
 
-Creates and **starts** a pool, returning it ready for use. `num_threads=0` auto-detects via `os.cpu_count()`. Use it as an async context manager, or call `close()` manually when finished.
+Creates and **starts** an `EventLoopThreadPool` (`num_threads=0` auto-detects CPU count).
 
 ### `run_in_pool`
 
@@ -426,7 +110,7 @@ Creates and **starts** a pool, returning it ready for use. `num_threads=0` auto-
 async def run_in_pool(coro: Any, *args: Any, num_threads: int = 0, **kwargs: Any) -> Any
 ```
 
-Runs a coroutine in a freshly-created pool (one-shot convenience). Spawns a pool, submits the task, awaits its result, then closes the pool.
+One-shot convenience helper: creates a pool, submits `coro(*args, **kwargs)`, awaits the result under a dedicated `CancelScope`, and closes the pool cleanly under a shield on exit.
 
 ### `checkpoint`
 
@@ -434,9 +118,7 @@ Runs a coroutine in a freshly-created pool (one-shot convenience). Spawns a pool
 async def checkpoint() -> None
 ```
 
-Checks the current task's Rust cancel stack (`RawTaskCancelState`) and raises `asyncio.CancelledError` if the current scope, or any unshielded ancestor, has been cancelled. Call periodically inside long-running code that cannot `await` frequently.
-
-Cancellation checks are **level-triggered** and never read or mutate CPython's `task.cancelling()` counter.
+Checks the current task's Rust cancel stack (`RawTaskCancelState`) and raises `asyncio.CancelledError` if an active, unshielded scope is cancelled. Level-triggered; never reads or mutates CPython `task.cancelling()`.
 
 ### `sleep`
 
@@ -444,14 +126,7 @@ Cancellation checks are **level-triggered** and never read or mutate CPython's `
 async def sleep(delay: float) -> None
 ```
 
-Sleeps for `delay` seconds while subscribing to the current task's `CancelScope` stack. Prefer `multiloop.sleep(...)` over `asyncio.sleep(...)` inside `CancelScope`, `fail_after`, `move_on_after`, and `TaskGroup` tasks so scope cancellation interrupts the sleep immediately.
-
-- **`delay`** (*float*): Sleep duration in seconds (`delay <= 0` delegates to `checkpoint()`; `NaN` raises `ValueError`).
-
-```python
-async with fail_after(0.05):
-    await multiloop.sleep(10)  # interrupted immediately on expiry
-```
+Cancellable sleep subscribed to the task's `CancelScope` stack. Use instead of `asyncio.sleep()` inside `CancelScope` / `TaskGroup` tasks so scope cancellation and deadlines wake immediately. `NaN` or `-inf` raise `ValueError`; finite `delay <= 0` executes `await checkpoint()`; `+inf` waits until cancelled.
 
 ### `wait_cancellable`
 
@@ -459,13 +134,11 @@ async with fail_after(0.05):
 async def wait_cancellable(awaitable: Awaitable[_T]) -> _T
 ```
 
-Bridges a foreign asyncio awaitable (e.g., `asyncio.sleep(...)` or third-party async I/O coroutines) so it honors active `CancelScope` cancellations and deadlines immediately. If a `CancelScope` cancels while waiting, the underlying task is cancelled cleanly and awaited before `asyncio.CancelledError` propagates.
-
-- **`awaitable`** (*Awaitable[_T]*): Foreign coroutine or awaitable to wrap.
+Bridges a foreign `asyncio` awaitable (such as `asyncio.sleep` or third-party async I/O) into the current `CancelScope` stack. Cancels and awaits the spawned child future cleanly if an active scope cancels.
 
 ```python
 async with fail_after(0.05):
-    await multiloop.wait_cancellable(asyncio.sleep(10))
+    await wait_cancellable(asyncio.sleep(10))
 ```
 
 ### `fail_after`
@@ -474,12 +147,7 @@ async with fail_after(0.05):
 def fail_after(seconds: float) -> CancelScope
 ```
 
-Returns a `CancelScope` that raises `TimeoutError` when the deadline expires (external `task.cancel()` propagates as `asyncio.CancelledError` instead of being converted).
-
-```python
-async with fail_after(5):
-    await long_operation()
-```
+Returns a `CancelScope` (`FAIL_AFTER` mode) that raises `multiloop.TimeoutError` on relative deadline expiry (`NaN` / `-inf` raise `ValueError`). External CPython `task.cancel()` still propagates as `asyncio.CancelledError`.
 
 ### `move_on_after`
 
@@ -487,14 +155,7 @@ async with fail_after(5):
 def move_on_after(seconds: float) -> CancelScope
 ```
 
-Returns a `CancelScope` that silently exits when the deadline expires (`scope.cancelled_caught` is `True` after the deadline fires; external `task.cancel()` propagates instead of being swallowed).
-
-```python
-async with move_on_after(5) as scope:
-    await maybe_slow()
-if scope.cancelled_caught:
-    print("timed out silently")
-```
+Returns a `CancelScope` (`MOVE_ON` mode) that suppresses its own deadline expiry (`scope.cancelled_caught = True`) without swallowing external `task.cancel()` or outer scopes.
 
 ### `fail_at`
 
@@ -502,13 +163,7 @@ if scope.cancelled_caught:
 def fail_at(deadline: float) -> CancelScope
 ```
 
-Returns a `CancelScope` with an **absolute monotonic deadline** that raises `TimeoutError` when the deadline expires. Use when a deadline is already known as a monotonic timestamp (e.g. derived from `current_effective_deadline()`); for relative seconds, use `fail_after`.
-
-```python
-deadline = asyncio.get_running_loop().time() + 5
-async with fail_at(deadline):
-    await long_operation()
-```
+Absolute monotonic `loop.time()` deadline equivalent of `fail_after(seconds)`.
 
 ### `move_on_at`
 
@@ -516,15 +171,7 @@ async with fail_at(deadline):
 def move_on_at(deadline: float) -> CancelScope
 ```
 
-Returns a `CancelScope` with an **absolute monotonic deadline** that silently exits when the deadline expires. `scope.cancelled_caught` is `True` after the deadline fires. For relative seconds, use `move_on_after`.
-
-```python
-deadline = asyncio.get_running_loop().time() + 5
-async with move_on_at(deadline) as scope:
-    await maybe_slow()
-if scope.cancelled_caught:
-    print("timed out silently")
-```
+Absolute monotonic `loop.time()` deadline equivalent of `move_on_after(seconds)`.
 
 ### `current_effective_deadline`
 
@@ -532,13 +179,7 @@ if scope.cancelled_caught:
 def current_effective_deadline() -> float
 ```
 
-Walks the task-local scope stack and returns the tightest (nearest) effective deadline among the active scopes. Shielded scopes act as a barrier: deadlines from scopes outside a shielded scope are invisible to code inside the shield. Returns `float("inf")` when no deadline is active.
-
-```python
-async with fail_after(10):
-    async with CancelScope(shield=True):
-        dl = current_effective_deadline()  # float("inf"): outer deadline is shielded
-```
+Walks the task's active `CancelScope` stack (stopping at any active `shield=True`) and returns the earliest effective monotonic deadline, or `float("inf")` if none is set.
 
 ### `get_logger`
 
@@ -546,14 +187,7 @@ async with fail_after(10):
 def get_logger(name: str | None = None) -> logging.LoggerAdapter[Any]
 ```
 
-Returns a structured logger adapter for the `multiloop` namespace. The adapter wraps the `"multiloop"` logger (or the `"multiloop.<name>"` sub-logger when `name` is given, which propagates to the root `"multiloop"` logger and inherits its level) and injects `task_id` and `span` structured fields into every emitted record.
-
-- **`name`** (*str | None*): Optional sub-logger name (e.g. `"pool"`).
-
-```python
-log = get_logger("pool")
-log.info("pool started", extra={"span": "boot"})
-```
+Returns a structured logger adapter under `"multiloop"` (or `"multiloop.<name>"`) injecting `task_id` and `span` fields.
 
 ### `set_log_level`
 
@@ -561,13 +195,7 @@ log.info("pool started", extra={"span": "boot"})
 def set_log_level(level: int) -> None
 ```
 
-Sets the multiloop logger's minimum log level. `level` is a `logging` level constant (e.g. `logging.INFO` or `logging.DEBUG`).
-
-```python
-import logging
-
-set_log_level(logging.DEBUG)
-```
+Sets the logging threshold on the root `"multiloop"` logger (e.g., `logging.INFO`).
 
 ---
 
@@ -575,83 +203,34 @@ set_log_level(logging.DEBUG)
 
 ### `Channel`
 
-High-performance cross-thread channel backed by the Rust native `RawAsyncChannel` state machine with anti-barging FIFO ordering protection and zero lost-wakeup signal races.
-
-#### Constructor
+Cross-thread, anti-barging FIFO channel backed by Rust `RawAsyncChannel` (`parking_lot::Mutex<ChannelState>`). `maxsize == 0` creates an unbounded channel; `maxsize < 0` raises `ValueError`; `bool` or non-`int` raises `TypeError`.
 
 ```text
 Channel(maxsize: int = 0)
 ```
 
-- **`maxsize`** (*int*): Channel capacity limit. `0` for unbounded channel.
-
-#### Methods
-
-##### `async send(item: Any, timeout: float | None = None)` -> `None`
-Sends an item into the channel. Suspends if the channel is full until space is available.
-- **`timeout`** (*float | None*): Optional timeout in seconds.
-- **Raises**: `ChannelClosedError` if the channel is closed, `TimeoutError` if timeout expires.
-
-##### `send_sync(item: Any, timeout: float | None = None)` -> `None`
-Synchronous blocking send, designed for worker threads executing synchronous tasks.
-- **`timeout`** (*float | None*): Maximum blocking time in seconds.
-- **Raises**: `ChannelClosedError` if the channel is closed, `TimeoutError` if timeout expires.
-
-##### `async recv(timeout: float | None = None)` -> `Any`
-Receives an item from the channel. Suspends if empty until an item is available.
-- **`timeout`** (*float | None*): Timeout in seconds.
-- **Raises**: `ChannelClosedError` if closed and empty, `TimeoutError` if timed out.
-
-##### `try_send(item: Any)` -> `bool`
-Non-blocking send. Returns `True` if the item was enqueued, `False` if the channel is full.
-- **Raises**: `ChannelClosedError` if the channel is closed.
-
-##### `try_recv()` -> `Any`
-Non-blocking receive.
-- **Raises**: `WouldBlock` if the channel is empty, `ChannelClosedError` if closed and empty.
-
-##### `qsize()` -> `int`
-Returns the number of items currently buffered in the channel.
-
-##### `close()` -> `None`
-Closes the channel. All pending senders/receivers are woken up with `ChannelClosedError`.
-
-##### `split()` -> `tuple[SendChannel, ReceiveChannel]`
-Splits this channel into a `(SendChannel, ReceiveChannel)` pair for interface segregation.
-
-##### `__aiter__()` & `__anext__()`
-Supports `async for item in ch:` iteration. Automatically terminates when the channel is closed and empty.
-
----
+- **`async send(item: Any, timeout: float | None = None)` -> `None`**: Sends `item`, suspending if full. `NaN` / `-inf` timeouts raise `ValueError` upfront; closed raises `ChannelClosedError`; expiry raises `TimeoutError`.
+- **`send_sync(item: Any, timeout: float | None = None)` -> `None`**: Blocking send for non-event-loop OS threads (raises `RuntimeError` if called on a running event loop thread).
+- **`async recv(timeout: float | None = None)` -> `Any`**: Receives an item (`ChannelClosedError` once closed and drained; `TimeoutError` on expiry).
+- **`recv_sync(timeout: float | None = None)` -> `Any`**: Blocking receive for non-event-loop OS threads (raises `RuntimeError` if called on a running event loop thread).
+- **`try_send(item: Any)` -> `bool`**: Non-blocking send; returns `False` when full or when putters are queued (`ChannelClosedError` if closed).
+- **`try_recv()` -> `Any`**: Non-blocking receive (`WouldBlock` if empty, `ChannelClosedError` if closed and drained).
+- **`qsize()` -> `int`**, **`empty()` -> `bool`**, **`full()` -> `bool`**, **`is_closed` -> `bool`**, **`maxsize` -> `int`**: Point-in-time observers.
+- **`close()` -> `None`**: Idempotent close; wakes queued `putters` with `ChannelClosedError`, preserves buffered/in-flight items until drained, then wakes remaining `getters` / `select_watchers`.
+- **`split()` -> `tuple[SendChannel, ReceiveChannel]`**: Returns lightweight directional views (not reference-counted).
+- **`__aiter__()` / `__anext__()`**: Supports `async for item in ch:` until closed and drained.
 
 ### `SendChannel`
 
-A send-only view of a `Channel` for interface segregation (Go `chan<- T` style).
+Send-only directional view (Go `chan<- T` style) over a `Channel`.
 
-- **`send(item, timeout=None)`**: Sends an item into the channel.
-- **`send_sync(item, timeout=None)`**: Synchronous blocking send.
-- **`try_send(item)` -> `bool`**: Non-blocking send.
-- **`close()`**: Closes the underlying channel.
-- **`is_closed`** -> `bool`: True if closed.
-- **`maxsize`** -> `int`: Maximum capacity.
-- **`full()`** -> `bool`: True if buffer is full.
-
----
+- Methods & properties: `send(item, timeout=None)`, `send_sync(item, timeout=None)`, `try_send(item)`, `close()`, `is_closed`, `maxsize`, `full()`, and `async with send_ch:` (auto-closes on exit).
 
 ### `ReceiveChannel`
 
-A receive-only view of a `Channel` for interface segregation (Go `<-chan T` style).
+Strictly read-only directional view (Go `<-chan T` style) over a `Channel`. Exposes **no `close()`** method and **no async context manager** (`__aenter__` / `__aexit__`).
 
-- **`recv(timeout=None)`**: Receives an item from the channel.
-- **`recv_sync(timeout=None)`**: Synchronous blocking receive from a worker thread.
-- **`try_recv()`**: Non-blocking receive.
-- **`close()`**: Closes the underlying channel.
-- **`is_closed`** -> `bool`: True if closed.
-- **`empty()`** -> `bool`: True if empty.
-- **`qsize()`** -> `int`: Number of buffered items.
-- **`__aiter__()` & `__anext__()`**: Async iteration support.
-
----
+- Methods & properties: `recv(timeout=None)`, `recv_sync(timeout=None)`, `try_recv()`, `is_closed`, `empty()`, `qsize()`, and `__aiter__()` / `__anext__()`.
 
 ### `select_channel`
 
@@ -663,21 +242,11 @@ async def select_channel(
 ) -> Any
 ```
 
-Selects the first ready channel from multiple `Channel` instances (Go `select`-style).
+Go `select`-style multiplexer across multiple `Channel` / `ReceiveChannel` objects (`T2`). Returns `(winning_channel, value)`, or `default` in non-blocking mode.
 
-- **Returns**: `(selected_channel, value)`.
-- **`default`**: When provided, `select_channel` is non-blocking: it tries each channel with `try_recv()` and returns `(channel, value)` for the first ready channel, or `default` if none is ready.
-- **Raises**: `ValueError` if no channels are given, `TimeoutError` if `timeout` is reached before any channel becomes ready, `ChannelClosedError` if **every** channel is closed and empty (a closed-empty channel can never become ready, so waiting would hang forever).
-
-**Closed-channel semantics**:
-- A closed channel that still holds buffered items reports ready and yields its data — closing never destroys buffered values.
-- A closed-and-empty channel is silently ignored while any other channel is still open (select keeps waiting for the open one).
-- When **all** channels are closed and empty, `select_channel` raises `ChannelClosedError` instead of hanging.
-
-**Example**:
-```python
-selected_ch, val = await select_channel(ch1, ch2, timeout=2.0)
-```
+- Probe phase rotates via a thread-local round-robin index (argument order does **not** grant priority).
+- A closed channel with buffered items remains selectable until drained; individually closed-empty channels are ignored until **all** passed channels are closed and empty, raising `ChannelClosedError`.
+- Raises `ValueError` on empty channel list, duplicate channel arguments, mixing `timeout` with `default`, or invalid `timeout` (`NaN` / `-inf`). Raises `TimeoutError` on expiry.
 
 ---
 
@@ -685,101 +254,56 @@ selected_ch, val = await select_channel(ch1, ch2, timeout=2.0)
 
 ### `TaskGroup`
 
-An async context manager that spawns and manages child tasks, backed by `CancelScope` for cancellation propagation. Supports optional structured concurrency throttling via `max_concurrency` or a shared `CapacityLimiter`.
+Structured concurrency nursery (`T3`, single-use, physically bound to its entering `AbstractEventLoop`). Guarantees every local and pool-dispatched child has physically completed before exiting `async with TaskGroup():`.
 
-```python
-async with TaskGroup(max_concurrency=10) as tg:
-    for url in urls:
-        tg.start_soon(fetch_url, url)
-# All child tasks are guaranteed finished here, with at most 10 running concurrently.
+```text
+TaskGroup(
+    name: str | None = None,
+    max_concurrency: int | None = None,
+    limiter: CapacityLimiter | None = None,
+    pool: EventLoopThreadPool | None = None,
+)
 ```
 
-#### Constructor
-- **`name`** (*str | None*): Optional group identifier.
-- **`max_concurrency`** (*int | None*): Optional maximum concurrent active child tasks. Automatically creates an internal `CapacityLimiter(max_concurrency)`.
-- **`limiter`** (*CapacityLimiter | None*): Optional external `CapacityLimiter` to share concurrency budgets across task groups.
-- **`pool`** (*EventLoopThreadPool | None*): Optional thread pool to schedule child tasks across worker event loops while retaining structured concurrency guarantees (cascading cancellation, barrier drain on exit, and exception group aggregation).
-
-#### Methods
-- **`start_soon(coro_fn, *args)` -> `TaskHandle`**: Spawns a child task and returns its handle immediately without blocking. Children spawned before the group is entered are tracked by the first entry.
-  - **Raises**: `RuntimeError` if called after the group has exited or called from a foreign event loop/thread (TaskGroup is physically scoped to a single loop); the orphan is cancelled and its exception consumed.
-- **`start(coro_fn, *args)` -> `TaskHandle`**: Spawns a child task, blocking until it calls `task_status.started()`.
-  - **Raises**: `RuntimeError` if called after the group has exited or called from a foreign event loop/thread, or if the child exits without calling `task_status.started()` (a silent handle to a dead task would hide the protocol violation).
-- **Raises**: Child exceptions are re-raised on exit; multiple failures surface as an `ExceptionGroup`. Cancelled children are not reported as errors, and when the host is cancelled while the group waits, all children are guaranteed finished before the block exits.
+- **`max_concurrency`** (*int | None*): Positive integer (`>= 1`, rejects `bool` / `<= 0` and cannot be combined with `limiter`). Creates an internal `CapacityLimiter`.
+- **`limiter`** (*CapacityLimiter | None*): External shared `CapacityLimiter`.
+- **`pool`** (*EventLoopThreadPool | None*): Schedules child tasks across worker event loops while keeping structured exit drain and exception aggregation.
+- **`start_soon(coro_fn, *args)` -> `TaskHandle`** / **`async start(coro_fn, *args)` -> `TaskHandle`**: Spawn children only while active (`IDLE`, exited, failed, or foreign-loop calls raise `RuntimeError`). `start()` passes a `TaskStatus` as the first argument and waits for `task_status.started()`.
+- **`cancel_all()` -> `None`**: Thread-safe (`T1`) cancellation of the group and all active children.
+- Child non-cancellation failures cancel siblings and propagate unwrapped (1 failure) or in `BaseExceptionGroup` (multiple). Child `CancelledError` cancels only that child silently.
 
 ### `TaskHandle`
 
-A handle to a child task spawned inside a `TaskGroup`, returned by `TaskGroup.start_soon()` and `TaskGroup.start()`. Awaiting the handle returns the task's result (or raises its exception).
+Host-loop-bound (**T3**) handle returned by `TaskGroup.start_soon()` and `TaskGroup.start()`. All property reads and `await handle` must execute on the owning `TaskGroup` event loop (`RuntimeError` from foreign loops/threads).
 
-#### Properties
-
-- **`status`** -> `TaskState`: Current lifecycle state — `TaskState.PENDING`, `TaskState.STARTED`, or `TaskState.FINISHED`.
-- **`result`** -> `Any`: The task's result once finished.
-  - **Raises**: `RuntimeError` if the task is not finished yet, `asyncio.CancelledError` if the task was cancelled.
-- **`exception`** -> `BaseException | None`: The task's exception, or `None` if it succeeded.
-  - **Raises**: `RuntimeError` if the task is not finished yet, `asyncio.CancelledError` if the task was cancelled (matching `asyncio.Future.exception()`).
-
-#### Awaitable
-`await handle` returns the task's result and re-raises its exception.
-
-```python
-h = tg.start_soon(worker, "a")
-result = await h
-```
+- **`status` -> `TaskState`**: `PENDING`, `STARTED`, or `FINISHED`.
+- **`result` -> `Any`**: Task return value (`RuntimeError` before finish, `asyncio.CancelledError` if cancelled).
+- **`exception` -> `BaseException | None`**: Raised exception or `None` (`RuntimeError` before finish, `asyncio.CancelledError` if cancelled).
+- **`await handle`**: Awaits completion and returns the result (or raises the task's exception).
 
 ### `TaskState`
 
-An `enum.Enum` representing the lifecycle state of a child task tracked by a `TaskHandle` (`handle.status`).
-
-- **`TaskState.PENDING`**: The task has been scheduled, or was started via `TaskGroup.start()` and has not yet called `task_status.started()`.
-- **`TaskState.STARTED`**: The task was spawned via `TaskGroup.start()`, has called `task_status.started()`, and is still running.
-- **`TaskState.FINISHED`**: The task has completed (succeeded, failed, or was cancelled).
+`enum.Enum` for `TaskHandle.status`: `TaskState.PENDING`, `TaskState.STARTED`, `TaskState.FINISHED`.
 
 ### `TaskStatus`
 
-Status tracker used with `TaskGroup.start()`. The spawned coroutine receives a `TaskStatus` instance as its first argument and calls `started()` once initialised, unblocking `TaskGroup.start()` so it can return the handle.
+Protocol object passed as the first argument to `TaskGroup.start(coro_fn, *args)`.
 
-```python
-async def worker(task_status: TaskStatus):
-    await setup()
-    task_status.started()  # unblocks TaskGroup.start()
-    await run()
-
-
-async with TaskGroup() as tg:
-    h = await tg.start(worker)
-```
-
-- **`started()`**: Marks the task as started, unblocking the pending `TaskGroup.start()`.
+- **`started()` -> `None`**: Thread-safe (`T1`), single-shot signal unblocking `TaskGroup.start()`. Calling more than once raises `RuntimeError`.
 
 ### `CancelScope`
 
-A task-local, single-use cancellation scope backed by a pure Rust `RawTaskCancelState` cancel stack (never modifying CPython `task.cancel()`, `task.uncancel()`, or `task.cancelling()`).
+Single-use, task-bound (`T4`) cancellation scope backed by Rust `RawTaskCancelState` without mutating CPython `task.cancelling()`. Must enter and exit strictly LIFO on the same `asyncio.Task` (`RuntimeError` on reuse, cross-task exit, or non-LIFO exit).
 
 ```text
 CancelScope(deadline: float = float("inf"), shield: bool = False)
 ```
 
-- **`deadline`** (*float*): Absolute monotonic deadline. `float("inf")` means no deadline. Mutating `.deadline` reschedules dynamically.
-- **`shield`** (*bool*): Scope barrier: masks enclosing `CancelScope` cancellations and deadlines on the Rust cancel stack while `shield` is `True` (supporting full async cleanup with `multiloop.sleep`, `Channel`, `Lock`, `wait_cancellable`, etc.), without ever touching CPython's `task.cancelling()`. External CPython `task.cancel()` calls are unaffected.
-
-#### Properties & Methods
-
-- **`cancel_called`** -> `bool`: `True` after `cancel()` has been called or deadline expired.
-- **`cancelled_caught`** -> `bool`: `True` if a move-on scope (`move_on_after` / `move_on_at`) absorbed its own cancellation.
-- **`deadline`** -> `float`: The absolute monotonic deadline (read/write).
-- **`shield`** -> `bool`: Whether the scope blocks parent `CancelScope` cancellation (read/write).
-- **`cancel()`**: Marks the scope cancelled in Rust and wakes any parked waiter via `call_soon_threadsafe`. Idempotent and thread-safe.
-
-#### Three-Mode Exit Contract
-
-When `async with scope:` exits `__aexit__`:
-1. **Plain `CancelScope` (`PLAIN`)**: If cancelled and the body exited normally (`exc_type is None`), raises `asyncio.CancelledError()` on exit; non-cancellation body exceptions pass through untouched.
-2. **`move_on_after` / `move_on_at` (`MOVE_ON`)**: Silently absorbs its own cancellation, sets `scope.cancelled_caught = True`, and returns `True`. External CPython `task.cancel()`, outer `CancelScope` cancellations, and non-cancellation body exceptions are not swallowed and propagate normally.
-3. **`fail_after` / `fail_at` (`FAIL_AFTER`)**: Converts its own cancellation/expiry (even if inner `CancelledError` was caught in the body) into `multiloop.TimeoutError`. External CPython `task.cancel()` is not converted and propagates as `asyncio.CancelledError`.
-
-#### Context Manager
-`async with CancelScope(...) as scope:` pushes the scope onto the current task's Rust cancel stack (`RuntimeError` if shared across tasks or re-entered).
+- **`deadline` -> `float`** (read/write, `T1`): Monotonic `loop.time()` cutoff; assigning reschedules the timer.
+- **`shield` -> `bool`** (read/write, `T1`): Blocks outer `CancelScope` cancellations and deadlines (does **not** block external CPython `task.cancel()`).
+- **`cancel_called` -> `bool`** (`T1`): `True` once `cancel()` was called or deadline expired.
+- **`cancelled_caught` -> `bool`** (`T1`): `True` only when a `MOVE_ON` scope absorbed its own cancellation.
+- **`cancel()` -> `None`** (`T1`): Thread-safe idempotent cancellation signal waking the parked waiter via `call_soon_threadsafe`.
 
 ---
 
@@ -787,192 +311,84 @@ When `async with scope:` exits `__aexit__`:
 
 ### `Lock`
 
-A cross-thread async mutual-exclusion lock.
+Task-owned, non-reentrant FIFO async mutex (`T2`). Always prefer `async with lock:` — forgotten `release()` is explicit caller UB with zero dead-owner auto-reaping.
 
-```python
-lock = Lock()
-
-async with lock:
-    critical_section()
-```
-
-- **`locked`** -> `bool`: `True` if the lock is held by a live task.
-- **`owner`** -> `asyncio.Task | None`: The task currently holding the lock, if any.
-
-> **Diagnostic properties** (`locked`/`owner`/`Semaphore.value`/`qsize`/`Event.is_set`/`TaskHandle.status`) are consistent snapshots taken under the relevant internal lock — they are **not** atomic across each other and not a substitute for the actual acquire/wait operations under concurrency.
-- **`acquire()`**: Acquires the lock, suspending until it is free.
-- **`try_acquire()` -> `bool`**: Non-blocking atomic attempt to acquire the lock immediately. Returns `True` if acquired, `False` otherwise.
-- **`release()`**: Releases the lock. Must be called by the owner. If the owning task finishes on the same event loop or is garbage-collected without calling `release()`, `Lock` automatically reaps the dead owner — waking the next queued FIFO waiter or transitioning directly to unlocked (`locked == False`, `owner is None`, `try_acquire() == True`).
+- **`async acquire()`**, **`try_acquire() -> bool`**, **`release()`**: Cross-thread FIFO (`RuntimeError` on same-task re-entry or wrong-task/unlocked `release()`).
+- **`locked -> bool`**, **`owner -> asyncio.Task | None`**: Side-effect-free point-in-time observers.
 
 ### `Semaphore`
 
-An async counting semaphore.
+Bounded FIFO counting semaphore (`0 <= borrowed <= max_value`, anonymous permits). `max_value` must be `int >= 0` (rejects `bool` / `< 0`).
 
-```text
-Semaphore(max_value: int)
-```
-
-- **`value`** -> `int`: Number of tokens currently available.
-- **`max_value`** -> `int`: Maximum number of tokens.
-- **`acquire()`**: Acquires a token, suspending until one is available.
-- **`try_acquire()` -> `bool`**: Non-blocking atomic attempt to acquire a permit immediately. Returns `True` if acquired, `False` otherwise.
-- **`release()`**: Releases a token back to the semaphore.
+- **`async acquire()`** (`T2`), **`try_acquire() -> bool`** (`T1`), **`release()`** (`T1`, raises `ValueError` atomically when `borrowed == 0`).
+- **`value -> int`**, **`max_value -> int`**: Point-in-time observers.
 
 ### `CapacityLimiter`
 
-A token-bucket style limiter supporting fractional tokens.
+Dynamically resizable integer concurrency limiter (`total_tokens: int >= 1`, rejects `bool`, floats, `<= 0`).
 
-```text
-CapacityLimiter(total_tokens: float)
-```
-
-- **`total_tokens`** -> `float`: Total capacity (readable and writable). Must be a finite positive number (`> 0`, finite); passing `NaN`, `inf`, `-inf`, or `<= 0` to `CapacityLimiter(total_tokens)` or the `total_tokens` setter raises `ValueError`.
-- **`total_capacity`** -> `int`: Integer floor capacity (`int(total_tokens)`).
-- **`available_tokens`** -> `float`: Tokens currently available (`total_tokens - borrowed_tokens`).
-- **`available_capacity`** -> `int`: Discrete integer token capacity currently available (`max(0, int(total_tokens) - borrowed)`).
-- **`borrowed_tokens`** -> `float`: Tokens currently borrowed.
-- **`snapshot()`** -> `(total, available, borrowed)`: Atomically consistent
-  read of all three counters under one lock acquisition. Use this instead of
-  reading the three properties separately when another thread may be resizing
-  `total_tokens` concurrently — separate reads can mix values computed
-  against different totals.
-- **`acquire()`**: Acquires one token, suspending until available.
-- **`try_acquire()` -> `bool`**: Non-blocking atomic attempt to borrow one token immediately. Returns `True` if acquired, `False` otherwise.
-- **`release()`**: Returns one token.
+- **`async acquire()`** (`T2`), **`try_acquire() -> bool`** (`T1`), **`release()`** (`T1`, raises `ValueError` when `borrowed == 0`).
+- **`total_tokens`** (get/set), **`total_capacity`**, **`available_tokens`** (may be negative during shrink deficit), **`available_capacity`** (`max(0, total - borrowed)`), **`borrowed_tokens`**: Point-in-time observers.
+- **`snapshot() -> tuple[int, int, int]`**: Atomic `(total_tokens, available_tokens, borrowed_tokens)` read under one lock acquisition.
 
 ### `Event`
 
-A cross-thread async event flag.
-
-```text
-Event()
-```
-
-- **`is_set`** -> `bool`: `True` once `set()` has been called.
-- **`set()`**: Sets the event and wakes all waiters.
-- **`wait()`**: Suspends until the event is set.
+Single-shot, sticky async broadcast flag (`is_set`, `set()` `T1`; `async wait()` `T2`). Permanently has **no `clear()`**.
 
 ### `Condition`
 
-A cross-thread async condition variable, typically paired with a `Lock`.
-
-```text
-Condition(lock: Lock | None = None)
-```
-
-- **`acquire()`** / **`release()`**: Manage the underlying lock.
-- **`wait()`**: Atomically releases the lock and suspends until notified.
-- **`wait_for(predicate)`**: Repeatedly waits until `predicate` returns a truthy value. The underlying lock must be held.
-- **`notify(n=1)`**: Wakes `n` waiting tasks.
-- **`notify_all()`**: Wakes all waiting tasks.
+FIFO condition variable paired with a `multiloop.Lock` (`TypeError` if non-`Lock` passed). Hold the lock (`async with cond:`) when reading/mutating predicate state and calling `wait()` / `wait_for(predicate)`. `notify(n=1)` and `notify_all()` are `T1` and do not require holding the lock.
 
 ### `Barrier`
 
-A cross-thread async barrier that blocks until a fixed number of parties arrive.
+Cyclic $N$-party barrier (`parties: int >= 1`, rejects `bool` / `<= 0`). `wait()` returns `BarrierWaitResult`; `abort()` and `reset()` (`T1`) wake waiting peers with `RuntimeError`. Pre-trip cancellation of any waiter automatically transitions `Barrier` into `broken = True` and wakes round peers with `RuntimeError`.
 
-```text
-Barrier(parties: int)
-```
-
-- **`parties`** -> `int`: Number of parties required to trip the barrier.
-- **`broken`** -> `bool`: `True` if the barrier is in a broken or aborted state.
-- **`n_waiting`** -> `int`: Number of parties currently waiting.
-- **`wait()`** -> `BarrierWaitResult`: Blocks until all parties arrive.
-- **`abort()`**: Aborts the barrier, waking all waiters with `RuntimeError`.
-- **`reset()`**: Resets the barrier to a healthy initial state for a new generation, waking any current waiters with `RuntimeError`.
+- Properties: `parties -> int`, `broken -> bool`, `n_waiting -> int`.
 
 ### `BarrierWaitResult`
 
-Result object returned by `Barrier.wait()`.
+Returned by `Barrier.wait()`:
 
-- **`parties`** -> `int`: Total number of parties in this barrier round.
-- **`index`** -> `int`: Zero-based arrival index (`0` to `parties - 1`) of the calling task, matching `threading.Barrier` (`index == 0` for the first task to arrive in the round; the last arriving task that trips the barrier receives `index == parties - 1`).
-- **`is_leader`** -> `bool`: `True` if this task arrived first in the round (`index == 0`).
+- **`parties -> int`**: Party count for the completed round.
+- **`index -> int`**: Arrival index `0 .. parties - 1` (`0` = first arriver, `parties - 1` = tripping party).
+- **`is_leader -> bool`**: `True` iff `index == 0`.
 
 ### `AsyncContext`
 
-Go `context.Context`-style cancellation context supporting cross-thread cascading task cancellation.
-
-```text
-ctx = AsyncContext(parent: AsyncContext | None = None)
-```
-
-- **`ctx.cancel()`**: Cancels this context and cascades cancellation thread-safely to all child contexts and submitted futures.
-- **`ctx.submit(pool, target, *args, **kwargs)`**: Submits a task to the pool bound to this context.
-- **`ctx.task_group(pool=None, name=None, max_concurrency=None, limiter=None)`**: Creates a `TaskGroup` linked to this context whose tasks cascade cancellation when the context is cancelled.
-- **`ctx.parent`**: The parent context, or `None` for a root context (read-only, fixed at construction).
-- **`ctx.is_cancelled`**: Returns `True` if cancelled.
-
----
+Tree-structured cross-thread cancellation context (`parent`, `is_cancelled`, `cancel()`, `task_group()` `T1`; `submit()` `T2`). `async with ctx:` calls `cancel()` on exit. Cancelling broadcasts immediately without draining raw `submit()` tasks; use `ctx.task_group(pool=pool)` when structured exit drain is required. `ctx.submit()` rejects user-supplied `cancel_scope=` with `TypeError`.
 
 ### `AsyncWaitGroup`
 
-Go `sync.WaitGroup`-style cross-thread synchronization primitive.
-
-```python
-wg = AsyncWaitGroup()
-wg.add(2)
-# In worker tasks: wg.done()
-await wg.wait()
-```
-
-All `add()` calls with a positive delta must happen-before the first `wait()` on the counter (matches Go `sync.WaitGroup`): a concurrent `add()` racing with `wait()` can lose its wakeup and hang forever. Negative deltas are allowed (Go semantics) but must never drive the counter below zero — doing so raises `RuntimeError`.
-
-Structured RAII tracking is supported via `async with wg.holding():`, `tg.start_soon(wg.track(coro))` (eager `add(1)` before scheduling), and `tg.start_soon(wg.wrap(fn))` to guarantee counter balance under exceptions and cancellations.
-
----
+Go `sync.WaitGroup` (`add(delta=1)`, `done()` `T1`; `wait()`, `holding()`, `track(coro)` `T2`). Rejects `bool` deltas (`TypeError`) and counter underflow (`RuntimeError`). Positive `add()` calls establishing a non-zero count must **happen-before** `wait()`; use `wg.track(coro)` (eager `add(1)` + `finally: done()`) when launching tracked tasks directly (`wrap()` was removed in `v0.2.0`).
 
 ### `AsyncOnce`
 
-Go `sync.Once`-style single execution primitive across multiple event loop threads.
-
-```python
-once = AsyncOnce()
-res = await once.do(init_function, arg1)
-```
-
-If the execution raises, subsequent callers re-raise the same exception. If the leader task is **cancelled**, the leader re-raises `CancelledError` while later callers receive `RuntimeError("AsyncOnce execution was cancelled")` — a `CancelledError` raised in an unrelated task would silently mark that task as cancelled.
-
----
+Single-execution cached latch (`await once.do(fn, *args, **kwargs)`, `T2`). At most one leader executes `fn`; followers receive the return value or a traceback-stripped clone of any raised exception. If the leader is cancelled, the leader raises `CancelledError` while followers and subsequent callers receive `RuntimeError("AsyncOnce execution was cancelled")`.
 
 ### `AsyncRWMutex`
 
-Go `sync.RWMutex`-style reader-writer lock allowing concurrent readers or single exclusive writer.
-
-```python
-rw = AsyncRWMutex()
-
-# Concurrent read access
-async with rw.reader():
-    read_data()
-
-# Exclusive write access
-async with rw.writer():
-    write_data()
-```
+Writer-preference read-write lock (`reader()`, `writer()` `T2`; returned guards `T4`). Multiple concurrent readers (same-task `reader()` is reentrant) or one exclusive writer; queued writers block new non-reentrant readers. Raises `RuntimeError` on writer re-entry, read-to-write upgrade, write-to-read downgrade, wrong-task guard exit, or guard reuse.
 
 ---
 
 ## Exceptions
 
-- **`MultiloopError`**: Base exception for all `multiloop` errors.
-
 ### `MultiloopError`
 
-Base exception for all `multiloop` errors.
+Base exception class (`Exception`) for all `multiloop`-specific errors.
 
 ### `ChannelClosedError`
 
-`ChannelClosedError(MultiloopError)` — raised when operating on a closed channel.
+`ChannelClosedError(MultiloopError)` — raised on operations against a closed (or closed and drained) `Channel`.
 
 ### `ThreadPoolClosedError`
 
-`ThreadPoolClosedError(MultiloopError, RuntimeError)` — raised when submitting tasks to a closed thread pool.
+`ThreadPoolClosedError(MultiloopError, RuntimeError)` — raised when starting or submitting to a closing/closed `EventLoopThreadPool`.
 
 ### `TimeoutError`
 
-`TimeoutError(MultiloopError)` — raised when a concurrency operation times out.
+`TimeoutError(MultiloopError)` — raised by `fail_after`, `fail_at`, `Channel.send`/`recv`, and `select_channel` on timeout expiry.
 
 ### `WouldBlock`
 
-`WouldBlock(MultiloopError)` — raised when a non-blocking operation (e.g. `try_recv()`) cannot proceed immediately.
+`WouldBlock(MultiloopError)` — raised by non-blocking `Channel.try_recv()` when no item is immediately buffered.

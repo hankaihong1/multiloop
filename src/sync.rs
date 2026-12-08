@@ -23,7 +23,6 @@ fn visit_waiter_entry(w: &WaiterEntry, visit: &PyVisit<'_>) -> Result<(), PyTrav
 struct LockWaiter {
     id: WaiterId,
     task_token: u64,
-    loop_id: usize,
     task_weak: Py<PyWeakrefReference>,
     loop_obj: Py<PyAny>,
     fut_obj: Py<PyAny>,
@@ -34,7 +33,6 @@ enum LockState {
     Locked {
         task_weak: Py<PyWeakrefReference>,
         task_token: u64,
-        loop_id: usize,
         ticket_id: Option<WaiterId>,
     },
 }
@@ -57,7 +55,6 @@ impl LockInner {
             let new_state = LockState::Locked {
                 task_weak: w.task_weak.clone_ref(py),
                 task_token: w.task_token,
-                loop_id: w.loop_id,
                 ticket_id: Some(w.id),
             };
             let old_state = std::mem::replace(&mut self.lock_state, new_state);
@@ -119,126 +116,28 @@ impl RawAsyncLock {
         }
     }
 
-    pub fn locked(&self, py: Python<'_>) -> bool {
-        loop {
-            let locked_ref = {
-                let guard = self.state.lock();
-                match &guard.lock_state {
-                    LockState::Unlocked => return false,
-                    LockState::Locked {
-                        task_weak,
-                        task_token,
-                        ..
-                    } => (task_weak.clone_ref(py), *task_token),
-                }
-            };
-            let (task_weak, task_token) = locked_ref;
-            let is_alive = task_weak.bind(py).upgrade().is_some();
-            drop(task_weak);
-            if is_alive {
-                return true;
-            }
-            self.on_owner_task_done(py, task_token);
-        }
+    pub fn locked(&self) -> bool {
+        matches!(self.state.lock().lock_state, LockState::Locked { .. })
     }
 
-    #[pyo3(signature = (caller_loop_id = None))]
-    pub fn owner(&self, py: Python<'_>, caller_loop_id: Option<usize>) -> Option<Py<PyAny>> {
-        let locked_ref = {
+    pub fn owner(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        let task_weak = {
             let guard = self.state.lock();
             match &guard.lock_state {
-                LockState::Locked {
-                    task_weak,
-                    task_token,
-                    loop_id,
-                    ..
-                } => Some((task_weak.clone_ref(py), *task_token, *loop_id)),
+                LockState::Locked { task_weak, .. } => Some(task_weak.clone_ref(py)),
                 LockState::Unlocked => None,
             }
-        };
-        let (task_weak, task_token, owner_loop_id) = locked_ref?;
-        match task_weak.bind(py).upgrade() {
-            Some(task_obj) => {
-                if caller_loop_id == Some(owner_loop_id) {
-                    let is_done = task_obj
-                        .call_method0("done")
-                        .and_then(|d| d.extract::<bool>())
-                        .unwrap_or(false);
-                    if is_done {
-                        drop(task_obj);
-                        drop(task_weak);
-                        self.on_owner_task_done(py, task_token);
-                        return None;
-                    }
-                }
-                Some(task_obj.unbind())
-            }
-            None => {
-                drop(task_weak);
-                self.on_owner_task_done(py, task_token);
-                None
-            }
-        }
+        }?;
+        task_weak.bind(py).upgrade().map(|t| t.unbind())
     }
 
     pub fn waiter_count(&self) -> usize {
         self.state.lock().waiters.len()
     }
 
-    /// If the lock is currently held by a task on `caller_loop_id`, return that task object
-    /// so the caller (running on that same event loop thread) can safely check `task.done()`.
-    pub fn check_owner_same_loop(
-        &self,
-        py: Python<'_>,
-        caller_loop_id: usize,
-    ) -> Option<Py<PyAny>> {
-        let locked_ref = {
-            let guard = self.state.lock();
-            match &guard.lock_state {
-                LockState::Locked {
-                    task_weak,
-                    task_token,
-                    loop_id,
-                    ..
-                } if *loop_id == caller_loop_id => Some((task_weak.clone_ref(py), *task_token)),
-                _ => None,
-            }
-        };
-        let (task_weak, task_token) = locked_ref?;
-        match task_weak.bind(py).upgrade() {
-            Some(task_obj) => Some(task_obj.unbind()),
-            None => {
-                drop(task_weak);
-                self.on_owner_task_done(py, task_token);
-                None
-            }
-        }
-    }
-
-    /// Invoked when the owning task finishes without calling `release()`.
-    pub fn on_owner_task_done(&self, py: Python<'_>, task_token: u64) {
-        let (old_state, next_waiter) = {
-            let mut guard = self.state.lock();
-            let is_owner = matches!(
-                guard.lock_state,
-                LockState::Locked {
-                    task_token: t,
-                    ..
-                } if t == task_token
-            );
-            if !is_owner {
-                return;
-            }
-            guard.handoff_locked(py)
-        };
-        drop(old_state);
-        self.wake_and_advance_on_closed_loop(py, next_waiter);
-    }
-
     pub fn try_acquire(
         &self,
         task_token: u64,
-        loop_id: usize,
         task_weak: Py<PyWeakrefReference>,
     ) -> PyResult<bool> {
         let (res, _dropped_state, _dropped_arg) = {
@@ -267,7 +166,6 @@ impl RawAsyncLock {
                             LockState::Locked {
                                 task_weak,
                                 task_token,
-                                loop_id,
                                 ticket_id: None,
                             },
                         );
@@ -284,7 +182,6 @@ impl RawAsyncLock {
     pub fn acquire_or_register(
         &self,
         task_token: u64,
-        loop_id: usize,
         task_weak: Py<PyWeakrefReference>,
         loop_obj: Py<PyAny>,
         fut_obj: Py<PyAny>,
@@ -308,7 +205,6 @@ impl RawAsyncLock {
                         LockState::Locked {
                             task_weak,
                             task_token,
-                            loop_id,
                             ticket_id: None,
                         },
                     );
@@ -319,7 +215,6 @@ impl RawAsyncLock {
                     guard.waiters.push_back(LockWaiter {
                         id,
                         task_token,
-                        loop_id,
                         task_weak,
                         loop_obj,
                         fut_obj,
@@ -402,12 +297,12 @@ impl RawAsyncLock {
 }
 
 // ============================================================================
-// RawAsyncSemaphore — fair FIFO permit semaphore with ticket conservation
+// RawAsyncSemaphore — strictly bounded borrowed-model FIFO semaphore (Option A)
 // ============================================================================
 
 struct SemaphoreInner {
     next_waiter_id: WaiterId,
-    value: usize,
+    borrowed: usize,
     max_value: usize,
     waiters: VecDeque<WaiterEntry>,
     granted_tickets: HashSet<WaiterId>,
@@ -416,7 +311,7 @@ struct SemaphoreInner {
 impl SemaphoreInner {
     fn alloc_id(&mut self) -> WaiterId {
         let id = self.next_waiter_id;
-        self.next_waiter_id = self.next_waiter_id.wrapping_add(1);
+        self.next_waiter_id = self.next_waiter_id.wrapping_add(1).max(1);
         id
     }
 }
@@ -427,31 +322,28 @@ pub struct RawAsyncSemaphore {
 }
 
 impl RawAsyncSemaphore {
-    fn transfer_or_restore_permit(&self, py: Python<'_>) {
+    fn wake_waiter_or_forward(&self, py: Python<'_>, mut waiter: WaiterEntry) {
         loop {
-            let next_waiter = {
+            if wake_pair_outside_lock(py, &waiter.event_loop, &waiter.future) {
+                break;
+            }
+            // Target loop closed: revoke granted ticket and forward or decrement borrowed
+            let next = {
                 let mut guard = self.state.lock();
+                if !guard.granted_tickets.remove(&waiter.id) {
+                    break;
+                }
                 if let Some(w) = guard.waiters.pop_front() {
                     guard.granted_tickets.insert(w.id);
                     Some(w)
                 } else {
-                    guard.value += 1;
+                    guard.borrowed = guard.borrowed.saturating_sub(1);
                     None
                 }
             };
-
-            match next_waiter {
+            match next {
+                Some(w) => waiter = w,
                 None => break,
-                Some(w) => {
-                    if wake_pair_outside_lock(py, &w.event_loop, &w.future) {
-                        break;
-                    }
-                    // Target loop closed: revoke granted ticket and try next waiter
-                    let mut guard = self.state.lock();
-                    if !guard.granted_tickets.remove(&w.id) {
-                        break;
-                    }
-                }
             }
         }
     }
@@ -468,7 +360,7 @@ impl RawAsyncSemaphore {
         Ok(RawAsyncSemaphore {
             state: Arc::new(Mutex::new(SemaphoreInner {
                 next_waiter_id: 1,
-                value: mv,
+                borrowed: 0,
                 max_value: mv,
                 waiters: VecDeque::new(),
                 granted_tickets: HashSet::new(),
@@ -477,7 +369,12 @@ impl RawAsyncSemaphore {
     }
 
     pub fn value(&self) -> usize {
-        self.state.lock().value
+        let guard = self.state.lock();
+        guard.max_value - guard.borrowed
+    }
+
+    pub fn borrowed(&self) -> usize {
+        self.state.lock().borrowed
     }
 
     pub fn max_value(&self) -> usize {
@@ -494,8 +391,8 @@ impl RawAsyncSemaphore {
 
     pub fn try_acquire(&self) -> bool {
         let mut guard = self.state.lock();
-        if guard.value > 0 && guard.waiters.is_empty() {
-            guard.value -= 1;
+        if guard.borrowed < guard.max_value && guard.waiters.is_empty() {
+            guard.borrowed += 1;
             true
         } else {
             false
@@ -504,8 +401,8 @@ impl RawAsyncSemaphore {
 
     pub fn acquire_or_register(&self, loop_obj: Py<PyAny>, fut_obj: Py<PyAny>) -> Option<WaiterId> {
         let mut guard = self.state.lock();
-        if guard.value > 0 && guard.waiters.is_empty() {
-            guard.value -= 1;
+        if guard.borrowed < guard.max_value && guard.waiters.is_empty() {
+            guard.borrowed += 1;
             None
         } else {
             let id = guard.alloc_id();
@@ -521,35 +418,44 @@ impl RawAsyncSemaphore {
     }
 
     pub fn cancel_waiter(&self, py: Python<'_>, ticket_id: WaiterId) {
-        let (was_granted, dropped_waiter) = {
+        let (next_waiter, dropped_waiter) = {
             let mut guard = self.state.lock();
             if let Some(pos) = guard.waiters.iter().position(|w| w.id == ticket_id) {
-                let removed = guard.waiters.remove(pos);
-                (false, removed)
+                (None, guard.waiters.remove(pos))
+            } else if guard.granted_tickets.remove(&ticket_id) {
+                if let Some(w) = guard.waiters.pop_front() {
+                    guard.granted_tickets.insert(w.id);
+                    (Some(w), None)
+                } else {
+                    guard.borrowed = guard.borrowed.saturating_sub(1);
+                    (None, None)
+                }
             } else {
-                (guard.granted_tickets.remove(&ticket_id), None)
+                (None, None)
             }
         };
         drop(dropped_waiter);
-        if was_granted {
-            self.transfer_or_restore_permit(py);
+        if let Some(w) = next_waiter {
+            self.wake_waiter_or_forward(py, w);
         }
     }
 
     pub fn release(&self, py: Python<'_>) -> PyResult<()> {
-        let has_waiter = {
+        let next_waiter = {
             let mut guard = self.state.lock();
-            if !guard.waiters.is_empty() {
-                true
-            } else if guard.value >= guard.max_value {
+            if guard.borrowed == 0 {
                 return Err(PyValueError::new_err("Semaphore released too many times"));
+            }
+            if let Some(w) = guard.waiters.pop_front() {
+                guard.granted_tickets.insert(w.id);
+                Some(w)
             } else {
-                guard.value += 1;
-                false
+                guard.borrowed -= 1;
+                None
             }
         };
-        if has_waiter {
-            self.transfer_or_restore_permit(py);
+        if let Some(w) = next_waiter {
+            self.wake_waiter_or_forward(py, w);
         }
         Ok(())
     }
@@ -573,12 +479,12 @@ impl RawAsyncSemaphore {
 }
 
 // ============================================================================
-// RawAsyncCapacityLimiter — dynamic token limiter with ticket conservation
+// RawAsyncCapacityLimiter — dynamic integer token limiter with ticket conservation
 // ============================================================================
 
 struct CapacityLimiterInner {
     next_waiter_id: WaiterId,
-    total_tokens: f64,
+    total_tokens: usize,
     borrowed: usize,
     waiters: VecDeque<WaiterEntry>,
     granted_tickets: HashSet<WaiterId>,
@@ -587,7 +493,7 @@ struct CapacityLimiterInner {
 impl CapacityLimiterInner {
     fn alloc_id(&mut self) -> WaiterId {
         let id = self.next_waiter_id;
-        self.next_waiter_id = self.next_waiter_id.wrapping_add(1);
+        self.next_waiter_id = self.next_waiter_id.wrapping_add(1).max(1);
         id
     }
 }
@@ -602,8 +508,7 @@ impl RawAsyncCapacityLimiter {
         loop {
             let next_waiter = {
                 let mut guard = self.state.lock();
-                let capacity = guard.total_tokens as usize;
-                if guard.borrowed < capacity {
+                if guard.borrowed < guard.total_tokens {
                     if let Some(w) = guard.waiters.pop_front() {
                         guard.borrowed += 1;
                         guard.granted_tickets.insert(w.id);
@@ -633,24 +538,22 @@ impl RawAsyncCapacityLimiter {
 }
 
 #[inline]
-fn validate_total_tokens(value: f64) -> PyResult<()> {
-    if !value.is_finite() || value <= 0.0 {
-        return Err(PyValueError::new_err(
-            "total_tokens must be a finite positive number",
-        ));
+fn validate_total_tokens(value: isize) -> PyResult<usize> {
+    if value < 1 {
+        return Err(PyValueError::new_err("total_tokens must be >= 1"));
     }
-    Ok(())
+    Ok(value as usize)
 }
 
 #[pymethods]
 impl RawAsyncCapacityLimiter {
     #[new]
-    pub fn new(total_tokens: f64) -> PyResult<Self> {
-        validate_total_tokens(total_tokens)?;
+    pub fn new(total_tokens: isize) -> PyResult<Self> {
+        let total = validate_total_tokens(total_tokens)?;
         Ok(RawAsyncCapacityLimiter {
             state: Arc::new(Mutex::new(CapacityLimiterInner {
                 next_waiter_id: 1,
-                total_tokens,
+                total_tokens: total,
                 borrowed: 0,
                 waiters: VecDeque::new(),
                 granted_tickets: HashSet::new(),
@@ -658,15 +561,15 @@ impl RawAsyncCapacityLimiter {
         })
     }
 
-    pub fn total_tokens(&self) -> f64 {
+    pub fn total_tokens(&self) -> usize {
         self.state.lock().total_tokens
     }
 
-    pub fn set_total_tokens(&self, py: Python<'_>, value: f64) -> PyResult<()> {
-        validate_total_tokens(value)?;
+    pub fn set_total_tokens(&self, py: Python<'_>, value: isize) -> PyResult<()> {
+        let total = validate_total_tokens(value)?;
         {
             let mut guard = self.state.lock();
-            guard.total_tokens = value;
+            guard.total_tokens = total;
         }
         self.wake_available_waiters(py);
         Ok(())
@@ -684,16 +587,15 @@ impl RawAsyncCapacityLimiter {
         self.state.lock().waiters.iter().map(|w| w.id).collect()
     }
 
-    pub fn snapshot(&self) -> (f64, f64, f64) {
+    pub fn snapshot(&self) -> (usize, i128, usize) {
         let guard = self.state.lock();
-        let avail = guard.total_tokens - (guard.borrowed as f64);
-        (guard.total_tokens, avail, guard.borrowed as f64)
+        let avail = (guard.total_tokens as i128) - (guard.borrowed as i128);
+        (guard.total_tokens, avail, guard.borrowed)
     }
 
     pub fn try_acquire(&self) -> bool {
         let mut guard = self.state.lock();
-        let capacity = guard.total_tokens as usize;
-        if guard.borrowed < capacity && guard.waiters.is_empty() {
+        if guard.borrowed < guard.total_tokens && guard.waiters.is_empty() {
             guard.borrowed += 1;
             true
         } else {
@@ -703,8 +605,7 @@ impl RawAsyncCapacityLimiter {
 
     pub fn acquire_or_register(&self, loop_obj: Py<PyAny>, fut_obj: Py<PyAny>) -> Option<WaiterId> {
         let mut guard = self.state.lock();
-        let capacity = guard.total_tokens as usize;
-        if guard.borrowed < capacity && guard.waiters.is_empty() {
+        if guard.borrowed < guard.total_tokens && guard.waiters.is_empty() {
             guard.borrowed += 1;
             None
         } else {
@@ -885,7 +786,7 @@ struct ConditionInner {
 impl ConditionInner {
     fn alloc_id(&mut self) -> WaiterId {
         let id = self.next_waiter_id;
-        self.next_waiter_id = self.next_waiter_id.wrapping_add(1);
+        self.next_waiter_id = self.next_waiter_id.wrapping_add(1).max(1);
         id
     }
 }
@@ -903,27 +804,51 @@ impl Default for RawAsyncCondition {
 
 impl RawAsyncCondition {
     fn wake_n(&self, py: Python<'_>, n: usize) {
-        let mut remaining = n;
-        while remaining > 0 {
-            let next_waiter = {
-                let mut guard = self.state.lock();
+        if n == 0 {
+            return;
+        }
+        let (cutoff_id, mut batch) = {
+            let mut guard = self.state.lock();
+            let cutoff = guard.next_waiter_id;
+            let count = n.min(guard.waiters.len());
+            let mut popped = Vec::with_capacity(count);
+            for _ in 0..count {
                 if let Some(w) = guard.waiters.pop_front() {
                     guard.notified_tickets.insert(w.id);
-                    Some(w)
-                } else {
-                    None
-                }
-            };
-            match next_waiter {
-                None => break,
-                Some(w) => {
-                    if wake_pair_outside_lock(py, &w.event_loop, &w.future) {
-                        remaining -= 1;
-                    } else {
-                        self.state.lock().notified_tickets.remove(&w.id);
-                    }
+                    popped.push(w);
                 }
             }
+            (cutoff, popped)
+        };
+
+        while !batch.is_empty() {
+            let mut failed_ids = Vec::new();
+            for w in batch {
+                if !wake_pair_outside_lock(py, &w.event_loop, &w.future) {
+                    failed_ids.push(w.id);
+                }
+            }
+            if failed_ids.is_empty() {
+                break;
+            }
+            batch = {
+                let mut guard = self.state.lock();
+                for id in &failed_ids {
+                    guard.notified_tickets.remove(id);
+                }
+                let mut replacements = Vec::with_capacity(failed_ids.len());
+                while replacements.len() < failed_ids.len() {
+                    if guard.waiters.front().is_some_and(|w| w.id < cutoff_id) {
+                        if let Some(w) = guard.waiters.pop_front() {
+                            guard.notified_tickets.insert(w.id);
+                            replacements.push(w);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                replacements
+            };
         }
     }
 }

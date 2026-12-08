@@ -288,34 +288,30 @@ async def test_cancel_all_concurrent_start_soon() -> None:
     async def noop() -> None:
         await asyncio.sleep(0)
 
-    tg = TaskGroup()
     stop = threading.Event()
     errors: list[BaseException] = []
 
-    def hammer() -> None:
+    async with TaskGroup() as tg:
+
+        def hammer() -> None:
+            try:
+                for _ in range(500):
+                    tg.cancel_all()
+            except BaseException as e:
+                errors.append(e)
+            finally:
+                stop.set()
+
+        t = threading.Thread(target=hammer)
+        t.start()
         try:
             for _ in range(500):
-                tg.cancel_all()
-        except BaseException as e:
-            errors.append(e)
+                tg.start_soon(noop)
+                await asyncio.sleep(0)
         finally:
-            stop.set()
-
-    t = threading.Thread(target=hammer)
-    t.start()
-    try:
-        for _ in range(500):
-            tg.start_soon(noop)
-            await asyncio.sleep(0)
-    finally:
-        t.join(timeout=10)
+            t.join(timeout=10)
 
     assert not errors, f"cancel_all raced with start_soon: {errors}"
-
-    # Cleanup: cancel everything and let the children finish.
-    tg.cancel_all()
-    handles = list(tg._children)
-    await asyncio.gather(*(h._task for h in handles), return_exceptions=True)
 
 
 # ───────────────────────────────────────────────────────────
@@ -336,39 +332,47 @@ async def test_start_soon_after_exit_raises() -> None:
 
 
 @pytest.mark.asyncio
-async def test_reenter_after_body_exception_clean() -> None:
-    """R5 revision C: re-entering after a body-exception exit must start a fresh
-    lifecycle — the old children (pre-cancelled by __aexit__) must not be
-    re-collected, or their stale CancelledError resurfaces on the second
-    exit."""
+async def test_taskgroup_forbids_idle_prespawn_and_reentry() -> None:
+    """v0.2.0: TaskGroup is strictly single-use and active-only (no IDLE pre-spawn or reuse)."""
+
+    async def _noop_start(ts: TaskStatus) -> None:
+        ts.started()
+
+    tg_idle = TaskGroup()
+    coro = _worker("pre")
+    with pytest.raises(RuntimeError, match="not active"):
+        tg_idle.start_soon(coro)
+    assert coro.cr_frame is None
+    with pytest.raises(RuntimeError, match="not active"):
+        await tg_idle.start(_noop_start)
+
     tg = TaskGroup()
+    async with tg:
+        h = tg.start_soon(_worker, "a")
+        assert await h == "a"
+
+    with pytest.raises(RuntimeError, match="reusable"):
+        async with tg:
+            pass
+    with pytest.raises(RuntimeError, match="not active"):
+        tg.start_soon(_worker, "b")
+    with pytest.raises(RuntimeError, match="not active"):
+        await tg.start(_noop_start)
+
+    tg_body_err = TaskGroup()
 
     async def boom() -> None:
         await asyncio.sleep(0.01)
         raise KeyError("child")
 
     with pytest.raises(KeyError, match="body"):
-        async with tg:
-            tg.start_soon(boom)
-            raise KeyError("body")  # body fails first → pre-cancel path
+        async with tg_body_err:
+            tg_body_err.start_soon(boom)
+            raise KeyError("body")
 
-    # Pre-fix: the second exit re-collected the cancelled child and raised
-    # a stale CancelledError here.  Fixed: fresh lifecycle, clean exit.
-    async with tg:
-        pass
-
-
-@pytest.mark.asyncio
-async def test_reenter_after_normal_exit_ok() -> None:
-    """normal exit → re-enter is a fresh lifecycle (children cleared,
-    start_soon works again)."""
-    tg = TaskGroup()
-    async with tg:
-        h = tg.start_soon(_worker, "a")
-        assert await h == "a"
-    async with tg:
-        h = tg.start_soon(_worker, "b")
-        assert await h == "b"
+    with pytest.raises(RuntimeError, match="reusable"):
+        async with tg_body_err:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -510,41 +514,9 @@ async def test_host_cancel_waits_for_children_to_finish() -> None:
     assert child_finally_ran.is_set()
 
 
-# ---------------------------------------------------------------------------
-# R8 Unit 3: children spawned before the first entry stay tracked
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_preexisting_children_tracked_through_first_entry() -> None:
-    """R8 Unit 3: children spawned BEFORE the first entry stay tracked —
-    the group waits for them at exit."""
-
-    finished = asyncio.Event()
-
-    async def child() -> None:
-        await asyncio.sleep(0.1)
-        finished.set()
-
-    tg = TaskGroup()
-    h = tg.start_soon(child)
-    async with tg:
-        await asyncio.sleep(0.02)
-    assert h._task.done()
-    assert finished.is_set()
-
-
-# ---------------------------------------------------------------------------
-# R10 P2: start() cancellation semantics (trio parity)
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.asyncio
 async def test_start_child_self_cancelled_after_started_returns_handle() -> None:
-    """R10 P2: a child that raises CancelledError right after started() must
-    not make start() itself raise — trio parity: start() completes once
-    started() is called; the failure surfaces via the group's soft exit.
-    Pre-fix: task.exception() raised CancelledError from start()'s finally."""
+    """v0.2.0: child CancelledError after started() returns handle and exits group cleanly."""
     started_flag = asyncio.Event()
 
     async def worker(task_status: TaskStatus) -> None:
@@ -553,39 +525,32 @@ async def test_start_child_self_cancelled_after_started_returns_handle() -> None
         raise asyncio.CancelledError()
 
     handle_result: TaskHandle | None = None
-    with pytest.raises(asyncio.CancelledError):
-        async with TaskGroup() as tg:
-            handle_result = await tg.start(worker)
-            await started_flag.wait()
-    # Pre-fix the start() call raised and handle_result stayed None.
+    async with TaskGroup() as tg:
+        handle_result = await tg.start(worker)
+        await started_flag.wait()
     assert handle_result is not None
+    assert handle_result.status == TaskState.FINISHED
 
 
 @pytest.mark.asyncio
-async def test_start_child_cancelled_before_started_cancels_siblings() -> None:
-    """R10 P2: when the child is cancelled before started(), start()
-    propagates the cancellation AND cancels siblings.  Pre-fix: the
-    finally's task.exception() raised before the consume/sibling-cancel
-    code ran, orphaning the siblings (they were never cancelled)."""
+async def test_start_child_cancelled_before_started_is_silent_to_siblings() -> None:
+    """v0.2.0: cancelling a child before started() propagates CancelledError to start() only."""
     child_task: asyncio.Task[Any] | None = None
     sibling_cancelled = asyncio.Event()
 
     async def worker(task_status: TaskStatus) -> None:
         nonlocal child_task
         child_task = asyncio.current_task()
-        await asyncio.sleep(10)  # never calls started()
+        await asyncio.sleep(10)
 
     async def sibling() -> None:
         try:
-            await sleep(10)
+            await sleep(0.05)
         except asyncio.CancelledError:
             sibling_cancelled.set()
             raise
 
     async with TaskGroup() as tg:
-        # Fire-and-forget: awaiting the returned handle would block until
-        # the 10s sibling finishes (TaskHandle.__await__ delegates to the
-        # underlying task), which would defeat the cancellation check below.
         tg.start_soon(sibling)
         start_task = asyncio.create_task(tg.start(worker))
         while child_task is None:
@@ -593,7 +558,7 @@ async def test_start_child_cancelled_before_started_cancels_siblings() -> None:
         child_task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await start_task
-        await asyncio.wait_for(sibling_cancelled.wait(), timeout=1.0)
+    assert not sibling_cancelled.is_set()
 
 
 @pytest.mark.asyncio
@@ -1099,36 +1064,129 @@ async def test_taskgroup_pool_externally_cancelled_child_is_silent() -> None:
             assert child_started.is_set()
             h_cancel._task.cancel()
 
+        # Worker completion barrier guarantees child_cancelled ran BEFORE TaskGroup.__aexit__ returned
+        assert child_cancelled.is_set()
         assert sibling_finished is True
         assert await h_ok == 42
         assert h_cancel._task.cancelled() is True
-        await asyncio.to_thread(child_cancelled.wait, 2.0)
-        assert child_cancelled.is_set()
 
 
 @pytest.mark.asyncio
-async def test_taskgroup_pool_child_manual_cancelled_error_propagates() -> None:
-    """A TaskGroup(pool=pool) child that manually raises CancelledError triggers sibling cancel and propagates."""
+async def test_taskgroup_pool_child_cancelled_error_is_silent() -> None:
+    """v0.2.0: a TaskGroup(pool=pool) child raising CancelledError is silent to siblings and host."""
     from multiloop.pool import EventLoopThreadPool
 
     sibling_cancelled = threading.Event()
+    sibling_finished = threading.Event()
 
     async def manual_cancel_child() -> None:
         await asyncio.sleep(0.01)
         raise asyncio.CancelledError()
 
-    async def slow_sibling() -> None:
+    async def normal_sibling() -> int:
         try:
-            await sleep(10.0)
+            await sleep(0.05)
+            sibling_finished.set()
+            return 7
         except asyncio.CancelledError:
             sibling_cancelled.set()
             raise
 
     async with EventLoopThreadPool(num_threads=2) as pool:
-        with pytest.raises(asyncio.CancelledError):
-            async with TaskGroup(pool=pool) as tg:
-                tg.start_soon(manual_cancel_child)
-                tg.start_soon(slow_sibling)
+        async with TaskGroup(pool=pool) as tg:
+            tg.start_soon(manual_cancel_child)
+            h = tg.start_soon(normal_sibling)
 
-        await asyncio.to_thread(sibling_cancelled.wait, 2.0)
-        assert sibling_cancelled.is_set()
+        assert not sibling_cancelled.is_set()
+        assert sibling_finished.is_set()
+        assert await h == 7
+
+
+@pytest.mark.asyncio
+async def test_taskhandle_cross_loop_access_raises_runtime_error() -> None:
+    """T3: accessing TaskHandle properties or awaiting it from a foreign loop raises RuntimeError."""
+    from multiloop.pool import EventLoopThreadPool
+
+    async def blocker() -> int:
+        await sleep(0.05)
+        return 11
+
+    async def probe_foreign(handle: TaskHandle) -> list[str]:
+        errs: list[str] = []
+        for fn_name in ("status", "result", "exception"):
+            try:
+                getattr(handle, fn_name)
+            except RuntimeError:
+                errs.append(fn_name)
+        try:
+            await handle
+        except RuntimeError:
+            errs.append("await")
+        return errs
+
+    async with EventLoopThreadPool(num_threads=2) as pool:
+        async with TaskGroup(pool=pool) as tg:
+            h1 = tg.start_soon(blocker)
+            h2 = tg.start_soon(probe_foreign, h1)
+        assert await h1 == 11
+        assert await h2 == ["status", "result", "exception", "await"]
+
+
+def test_taskstatus_started_called_twice_raises() -> None:
+    """TaskStatus.started() may only be called once."""
+    ts = TaskStatus()
+    ts.started()
+    with pytest.raises(RuntimeError, match="only be called once"):
+        ts.started()
+
+
+@pytest.mark.asyncio
+async def test_taskgroup_start_cancellation_cancels_unstarted_child_and_preserves_cancelled_error() -> (
+    None
+):
+    """Cancelling tg.start() cancels unstarted child and never masks CancelledError."""
+    child_started = asyncio.Event()
+    child_cancelled = asyncio.Event()
+    child_done = asyncio.Event()
+
+    async def never_starts(_ts: TaskStatus) -> None:
+        child_started.set()
+        try:
+            await sleep(10.0)
+        except asyncio.CancelledError:
+            child_cancelled.set()
+            raise
+        finally:
+            child_done.set()
+
+    async with TaskGroup() as tg:
+        start_task = asyncio.create_task(tg.start(never_starts))
+        await child_started.wait()
+        start_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start_task
+    assert child_cancelled.is_set()
+    assert child_done.is_set()
+
+
+@pytest.mark.asyncio
+async def test_taskgroup_inside_cancelled_task_finally_uses_enter_cancelling_baseline() -> None:
+    """TaskGroup entered inside an already-cancelled task's finally block detects internal vs outer cancel."""
+
+    async def failing_cleanup_child() -> None:
+        await sleep(0.01)
+        raise ValueError("cleanup boom")
+
+    async def target() -> None:
+        try:
+            await asyncio.sleep(10.0)
+        finally:
+            async with TaskGroup() as tg:
+                tg.start_soon(failing_cleanup_child)
+                await sleep(10.0)
+
+    t = asyncio.create_task(target())
+    await asyncio.sleep(0.01)
+    t.cancel()
+    with pytest.raises(ValueError, match="cleanup boom"):
+        await asyncio.wait_for(t, timeout=2.0)
