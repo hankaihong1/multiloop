@@ -2,8 +2,26 @@ use super::*;
 use parking_lot::Mutex;
 use pyo3::{Py, PyAny, Python};
 
-// CPython 3.14t gc.collect() returns 0 without collecting if called concurrently by another thread.
+// CPython 3.14t/3.15t gc.collect() returns 0 without collecting if another thread is running GC.
 static GC_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn force_full_gc(py: Python<'_>) {
+    let locals = pyo3::types::PyDict::new(py);
+    py.run(
+        c"import gc, time
+_base = gc.get_stats()[-1]['collections']
+_deadline = time.monotonic() + 2.0
+while gc.get_stats()[-1]['collections'] < _base + 2 and time.monotonic() < _deadline:
+    gc.collect()
+    if gc.get_stats()[-1]['collections'] < _base + 2:
+        time.sleep(0.001)
+assert gc.get_stats()[-1]['collections'] >= _base + 2, f'GC failed to complete 2 full collections: {gc.get_stats()}'
+",
+        Some(&locals),
+        None,
+    )
+    .unwrap();
+}
 
 #[test]
 fn test_waitgroup_done_underflow() {
@@ -1229,9 +1247,14 @@ ch_inf.try_send(n_inf_payload)
 
 del n_buf, n_wait, n_get, n_sel, n_inf_waiter, n_inf_payload
 del ch_buf, ch_wait, ch_sel, ch_inf
-gc.collect()
-gc.collect()
-survived = [
+",
+            Some(&globals),
+            None,
+        )
+        .unwrap();
+        force_full_gc(py);
+        py.run(
+            c"survived = [
     name
     for name, r in (
         ('buf', ref_buf()),
@@ -1326,10 +1349,14 @@ pool.push_global_batch([[n_first], [n_buf]])
 # leaving [n_buf] inside buffers[0] forming pool -> buffers[0] -> [n_buf] -> pool
 first = pool.pop_work(0)
 del first, n_first, n_buf, pool
-gc.collect()
-gc.collect()
-pool_collected = metrics_visited and ref_first() is None and ref_buf() is None
 ",
+            Some(&globals),
+            None,
+        )
+        .unwrap();
+        force_full_gc(py);
+        py.run(
+            c"pool_collected = metrics_visited and ref_first() is None and ref_buf() is None",
             Some(&globals),
             None,
         )
@@ -1386,6 +1413,7 @@ assert len(reentered) == 1
 
 #[test]
 fn test_raw_lock_side_effect_free_observers_and_no_dead_owner_reaping() {
+    let _gc_guard = GC_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     Python::attach(|py| {
         let lock = crate::sync::RawAsyncLock::new();
         let globals = pyo3::types::PyDict::new(py);
@@ -1432,7 +1460,7 @@ f2 = DummyFut()
         // Drop Python strong reference to t1 and GC: lock MUST remain locked (no dead-owner reaping)
         globals.del_item("t1").unwrap();
         drop(t1);
-        py.run(c"import gc; gc.collect()", None, None).unwrap();
+        force_full_gc(py);
         assert!(lock.locked());
         assert!(lock.owner(py).is_none());
 
