@@ -16,7 +16,7 @@ from collections.abc import Callable, Iterable
 from contextlib import suppress
 from typing import Any, Protocol, Self
 
-from multiloop._cancel import CancelScope
+from multiloop._cancel import CancelScope, _check_not_cancelled
 from multiloop._logging import get_logger
 from multiloop._metrics import MetricsCollector
 from multiloop._options import PoolOptions
@@ -208,6 +208,7 @@ class _PoolWorkItem:
         try:
             if self._cancel_scope is not None:
                 async with self._cancel_scope:
+                    _check_not_cancelled()
                     res = await self._invoke_target()
             else:
                 res = await self._invoke_target()

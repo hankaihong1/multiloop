@@ -493,14 +493,16 @@ class TaskGroup:
             with self._children_lock:
                 cancel_reason = self._cancel_reason
                 self._state = _TGState.EXITED_CLEAN
+            if effective_exc_val is not None:
+                await self._cancel_scope.__aexit__(exc_type, exc_val, exc_tb)
+                return False
             if cancel_reason == _CancelReason.CONTEXT_CANCEL:
-                self._cancel_scope._mode = MOVE_ON
                 await self._cancel_scope.__aexit__(None, None, None)
                 raise asyncio.CancelledError()
             if internal_scope_cancel or cancel_reason == _CancelReason.USER_CANCEL_ALL:
                 if not has_outer:
                     self._cancel_scope._mode = MOVE_ON
-                return await self._cancel_scope.__aexit__(None, None, None)
+                return await self._cancel_scope.__aexit__(exc_type, exc_val, exc_tb)
             if not has_outer and self._cancel_scope.cancel_called:
                 self._cancel_scope._mode = MOVE_ON
             return await self._cancel_scope.__aexit__(exc_type, exc_val, exc_tb)

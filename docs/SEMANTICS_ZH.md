@@ -114,7 +114,8 @@ AsyncContext._lock -> (release) -> TaskGroup._children_lock -> (release) -> Canc
    - `shield=True` 屏蔽所有外层 `CancelScope` 的取消与 deadline（`current_effective_deadline()` 截断至最内层活跃屏蔽层）。
    - 纯 Rust 取消栈永不修改 CPython `task.cancelling()`。
 4. **取消契约**：
-   - `__aexit__` 严格执行三模式退出规则：`PLAIN` 在自身被取消且代码块正常退出时抛 `asyncio.CancelledError`；`MOVE_ON` **仅**吸收自身取消（置 `cancelled_caught = True`）；`FAIL_AFTER` **仅**将自身取消转换为 `multiloop.TimeoutError`（`cancelled_caught` 保持 `False`；代码块内部因外层作用域或外部 `task.cancel()` 抛出的 `CancelledError` 均原样穿透）。
+   - `__aexit__` 永不推翻正常完成退出（`exc_type is None`）的代码块结果（即使并发触发 `scope.cancel()`，已完成操作结果依然生效且 `cancelled_caught` 保持 `False`）；仅当代码块以 `asyncio.CancelledError` 退出时，`PLAIN` 原样传播，`MOVE_ON` **仅**吸收自身取消（置 `cancelled_caught = True`），`FAIL_AFTER` **仅**将自身取消转换为 `multiloop.TimeoutError`（外层作用域或外部 `task.cancel()` 抛出的 `CancelledError` 一律原样穿透）。
+   - 每个 `multiloop` 挂起等待点（`_await_cancellable`）在唤醒返回前都会再次校验 `is_effectively_cancelled()`，确保同 tick 唤醒与超时/取消竞态会先抛 `CancelledError` 并触发预约回滚或转发，而不会先提交副作用再在退出时报错。
    - 修改 `scope.shield` 时必须先释放 `CancelScope._lock` 再调用 Rust 层唤醒，确保 `call_soon_threadsafe` 在所有锁之外执行。
 5. **顺序与公平性**：取消栈按由内而外顺序求值，遇到 `shield=True` 即停止。任意时刻单个任务在挂起点最多持有一个活跃 `parked: Option<WaiterEntry>` 槽位。
 6. **重入、关闭与故障语义**：重入已使用 `CancelScope`、非 LIFO 弹出或跨任务 `__aexit__` 均抛 `RuntimeError`。`sleep(delay)` 对 `NaN` / `-inf` 抛 `ValueError`，对 `delay <= 0` 执行 `await checkpoint()`。`wait_cancellable(awaitable)` 通过 `asyncio.ensure_future` 包装外部可等待对象，在取消清理期使用取消吸收重试循环等待 `child` 彻底结束以防二次外部取消遗弃子任务，并原样保留外层取消/异常。

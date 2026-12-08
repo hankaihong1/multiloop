@@ -1,5 +1,7 @@
 import asyncio
+import gc
 import threading
+import warnings
 from contextlib import suppress
 
 import pytest
@@ -993,3 +995,26 @@ async def test_rwmutex_guard_wrong_task_or_reused_exit_raises() -> None:
     await write_guard.__aexit__(None, None, None)
     async with rw.writer():
         pass
+
+
+@pytest.mark.asyncio
+async def test_waitgroup_track_pre_step_cancel_does_not_deadlock() -> None:
+    """Cancelling a task wrapping wg.track(coro) before its first step must call done() once and close coro."""
+
+    async def _worker() -> None:
+        await asyncio.sleep(1.0)
+
+    wg = AsyncWaitGroup()
+    coro = _worker()
+    tracked = wg.track(coro)
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        t = asyncio.create_task(tracked)
+        t.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t
+        await asyncio.wait_for(wg.wait(), timeout=0.2)
+        del tracked, t, coro
+        gc.collect()
+
+    assert not [w for w in recorded if "never awaited" in str(w.message)]

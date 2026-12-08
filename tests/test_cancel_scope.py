@@ -112,16 +112,17 @@ async def test_checkpoint_noop_no_scope() -> None:
 
 @pytest.mark.asyncio
 async def test_checkpoint_raises_when_cancelled() -> None:
-    """checkpoint() raises CancelledError under the Rust task cancel stack (RawTaskCancelState) without touching task.cancelling()."""
+    """checkpoint() raises CancelledError under RawTaskCancelState; Option A exits normally once caught."""
     task = asyncio.current_task()
     assert task is not None
-    with pytest.raises(asyncio.CancelledError):
-        async with CancelScope() as scope:
-            scope.cancel()
-            assert task.cancelling() == 0
-            with pytest.raises(asyncio.CancelledError):
-                await checkpoint()
-            assert task.cancelling() == 0
+    async with CancelScope() as scope:
+        scope.cancel()
+        assert task.cancelling() == 0
+        with pytest.raises(asyncio.CancelledError):
+            await checkpoint()
+        assert task.cancelling() == 0
+    assert scope.cancel_called is True
+    assert scope.cancelled_caught is False
     assert task.cancelling() == 0
 
 
@@ -508,12 +509,13 @@ async def test_move_on_zero_silent_with_await() -> None:
 
 @pytest.mark.asyncio
 async def test_move_on_zero_silent_no_await() -> None:
-    """move_on_after(0) with an await-free body completes cleanly."""
+    """move_on_after(0) with an await-free body completes cleanly without catching cancellation."""
     task = asyncio.current_task()
     assert task is not None
     async with move_on_after(0) as scope:
         pass
-    assert scope.cancelled_caught
+    assert scope.cancel_called is True
+    assert scope.cancelled_caught is False
     assert task.cancelling() == 0
 
 
@@ -590,6 +592,8 @@ async def test_precancelled_move_on_await_free_body() -> None:
     scope.cancel()
     async with scope:
         pass
+    assert scope.cancel_called is True
+    assert scope.cancelled_caught is False
     task = asyncio.current_task()
     assert task is not None
     assert task.cancelling() == 0
@@ -610,13 +614,14 @@ async def test_inherited_cancel_not_converted() -> None:
     """Ancestor cancellation is not converted by fail_after (only its own
     cancel is handled — trio semantics)."""
     outer = CancelScope()
-    with pytest.raises(asyncio.CancelledError):
-        async with outer:
-            outer.cancel()
-            scope = fail_after(60)
-            with pytest.raises(asyncio.CancelledError):
-                async with scope:
-                    await sleep(0)
+    scope = fail_after(60)
+    async with outer:
+        outer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            async with scope:
+                await sleep(0)
+    assert outer.cancel_called is True
+    assert scope.cancelled_caught is False
 
 
 @pytest.mark.asyncio
@@ -692,24 +697,23 @@ async def test_cancel_scope_dynamic_shield_toggle() -> None:
     task = asyncio.current_task()
     assert task is not None
 
-    with pytest.raises(asyncio.CancelledError):
-        async with CancelScope() as outer:
-            async with CancelScope() as inner:
-                outer.cancel()
-                assert task.cancelling() == 0
+    async with CancelScope() as outer, CancelScope() as inner:
+        outer.cancel()
+        assert task.cancelling() == 0
 
-                # Turn on shield: blocks outer scope cancellation
-                inner.shield = True
-                assert not inner._effectively_cancelled()
-                await sleep(0.01)  # must not raise CancelledError
+        # Turn on shield: blocks outer scope cancellation
+        inner.shield = True
+        assert not inner._effectively_cancelled()
+        await sleep(0.01)  # must not raise CancelledError
 
-                # Turn off shield: exposes outer cancellation
-                inner.shield = False
-                assert inner._effectively_cancelled()
-                assert task.cancelling() == 0
+        # Turn off shield: exposes outer cancellation
+        inner.shield = False
+        assert inner._effectively_cancelled()
+        assert task.cancelling() == 0
 
-                with pytest.raises(asyncio.CancelledError):
-                    await sleep(0.01)
+        with pytest.raises(asyncio.CancelledError):
+            await sleep(0.01)
+    assert outer.cancel_called is True
     assert task.cancelling() == 0
 
 
@@ -791,13 +795,15 @@ async def test_shield_restores_outer_cancellation_on_exit() -> None:
                     shield_body_ran = True
                 assert outer._effectively_cancelled()
                 assert task.cancelling() == 1
+                await checkpoint()
         assert shield_body_ran
         assert task.cancelling() == 1
 
-        # An expired deadline on the shield scope itself still raises CancelledError on exit
+        # An expired deadline on the shield scope itself raises CancelledError at wait points
         with pytest.raises(asyncio.CancelledError):
             async with CancelScope(deadline=asyncio.get_running_loop().time() - 1, shield=True):
                 assert task.cancelling() == 1
+                await checkpoint()
         assert task.cancelling() == 1
     finally:
         while task.cancelling() > 0:
@@ -819,12 +825,12 @@ async def test_shield_restores_outer_cancellation_on_exit() -> None:
         ("nested_aenter_in_move_on", 2),
         ("plain_scope_escaped_cancel", 0),
         ("plain_scope_escaped_cancel", 2),
-        ("plain_scope_caught_raises_on_exit", 0),
-        ("plain_scope_caught_raises_on_exit", 2),
+        ("plain_scope_caught_exits_normally", 0),
+        ("plain_scope_caught_exits_normally", 2),
         ("fail_after_escaped_timeout", 0),
         ("fail_after_escaped_timeout", 2),
-        ("fail_after_caught_raises_timeout_on_exit", 0),
-        ("fail_after_caught_raises_timeout_on_exit", 2),
+        ("fail_after_caught_exits_normally", 0),
+        ("fail_after_caught_exits_normally", 2),
     ],
 )
 async def test_cancel_scope_route3_exit_contracts(trigger_mode: str, external_cancels: int) -> None:
@@ -851,7 +857,16 @@ async def test_cancel_scope_route3_exit_contracts(trigger_mode: str, external_ca
                 assert task.cancelling() == external_cancels
                 async with CancelScope():
                     pass
-            assert scope.cancelled_caught is True
+            assert scope.cancel_called is True
+            assert scope.cancelled_caught is False
+            assert task.cancelling() == external_cancels
+
+            async with move_on_after(60) as scope2:
+                scope2.cancel()
+                assert task.cancelling() == external_cancels
+                async with CancelScope():
+                    await checkpoint()
+            assert scope2.cancelled_caught is True
             assert task.cancelling() == external_cancels
 
         elif trigger_mode == "plain_scope_escaped_cancel":
@@ -862,15 +877,14 @@ async def test_cancel_scope_route3_exit_contracts(trigger_mode: str, external_ca
                     await sleep(10)
             assert task.cancelling() == external_cancels
 
-        elif trigger_mode == "plain_scope_caught_raises_on_exit":
-            with pytest.raises(asyncio.CancelledError):
-                async with CancelScope() as scope:
-                    scope.cancel()
-                    try:
-                        await checkpoint()
-                    except asyncio.CancelledError:
-                        pass
-                    assert task.cancelling() == external_cancels
+        elif trigger_mode == "plain_scope_caught_exits_normally":
+            async with CancelScope() as scope:
+                scope.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await checkpoint()
+                assert task.cancelling() == external_cancels
+            assert scope.cancel_called is True
+            assert scope.cancelled_caught is False
             assert task.cancelling() == external_cancels
 
         elif trigger_mode == "fail_after_escaped_timeout":
@@ -881,15 +895,14 @@ async def test_cancel_scope_route3_exit_contracts(trigger_mode: str, external_ca
                     await checkpoint()
             assert task.cancelling() == external_cancels
 
-        elif trigger_mode == "fail_after_caught_raises_timeout_on_exit":
-            with pytest.raises(TimeoutError):
-                async with fail_after(60) as scope:
-                    scope.cancel()
-                    try:
-                        await checkpoint()
-                    except asyncio.CancelledError:
-                        pass
-                    assert task.cancelling() == external_cancels
+        elif trigger_mode == "fail_after_caught_exits_normally":
+            async with fail_after(60) as scope:
+                scope.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await checkpoint()
+                assert task.cancelling() == external_cancels
+            assert scope.cancel_called is True
+            assert scope.cancelled_caught is False
             assert task.cancelling() == external_cancels
     finally:
         while task.cancelling() > 0:
@@ -935,7 +948,15 @@ async def test_cancel_scope_route3_shield_contracts(boundary_mode: str, outer_ca
                     inner.cancel()
                     async with CancelScope():
                         pass
-                assert inner.cancelled_caught is True
+                assert inner.cancel_called is True
+                assert inner.cancelled_caught is False
+                assert task.cancelling() == outer_cancels
+
+                async with move_on_after(60) as inner2:
+                    inner2.cancel()
+                    async with CancelScope():
+                        await checkpoint()
+                assert inner2.cancelled_caught is True
                 assert task.cancelling() == outer_cancels
             assert task.cancelling() == outer_cancels
 
@@ -950,6 +971,7 @@ async def test_cancel_scope_route3_shield_contracts(boundary_mode: str, outer_ca
                             await sleep(0.01)
                         completed_shield = True
                         assert task.cancelling() == outer_cancels
+                    await checkpoint()
             assert completed_shield is True
             assert task.cancelling() == outer_cancels
     finally:
@@ -1196,20 +1218,32 @@ async def test_async_context_cancel_waits_for_worker_finally() -> None:
 
 
 @pytest.mark.asyncio
-async def test_fail_after_raises_timeout_across_shield_without_trailing_await() -> None:
-    """Expired fail_after converts to TimeoutError on __aexit__ even across shield with no trailing await."""
+async def test_fail_after_option_a_across_shield_boundary() -> None:
+    """Option A: expired fail_after after shield completes normally without trailing wait, or converts trailing checkpoint to TimeoutError."""
+    async with fail_after(0.02) as scope_no_wait, CancelScope(shield=True):
+        await sleep(0.05)
+    assert scope_no_wait.cancel_called is True
+    assert scope_no_wait.cancelled_caught is False
+
     with pytest.raises(TimeoutError):
         async with fail_after(0.02):
             async with CancelScope(shield=True):
                 await sleep(0.05)
+            await checkpoint()
 
 
 @pytest.mark.asyncio
-async def test_plain_cancel_scope_raises_cancelled_on_exit() -> None:
-    """PLAIN CancelScope cancelled without subsequent await still raises CancelledError on exit."""
+async def test_plain_cancel_scope_option_a_no_wait_point_exits_normally() -> None:
+    """Option A: PLAIN CancelScope cancelled without hitting a wait point exits normally; checkpoint raises CancelledError."""
+    async with CancelScope() as scope:
+        scope.cancel()
+    assert scope.cancel_called is True
+    assert scope.cancelled_caught is False
+
     with pytest.raises(asyncio.CancelledError):
-        async with CancelScope() as scope:
-            scope.cancel()
+        async with CancelScope() as scope2:
+            scope2.cancel()
+            await checkpoint()
 
 
 @pytest.mark.asyncio
@@ -1448,6 +1482,7 @@ async def test_nested_move_on_and_fail_after_respect_unshielded_outer_cancel() -
                 await sleep(1.0)
             assert shielded_move.cancelled_caught is True
             shielded_after = True
+            await checkpoint()
     assert shielded_after is True
 
 
@@ -1612,6 +1647,7 @@ async def test_cancel_scope_concurrent_shield_toggle_and_cache_consistency() -> 
             # Exited shield while outer is cancelled: cache must immediately be True
             assert state.is_effectively_cancelled()
             assert _is_current_task_cancelled()
+            await checkpoint()
 
     # 2. Direct multi-thread RawTaskCancelState stress verifying cache matches protected stack
     raw = _RawTaskCancelState()
@@ -1749,3 +1785,33 @@ async def test_wait_cancellable_double_external_cancel_drains_child_finally() ->
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, timeout=2.0)
     assert cleanup_finished.is_set()
+
+
+@pytest.mark.asyncio
+async def test_cancel_scope_option_a_completed_body_not_overridden() -> None:
+    """Option A: normal body completion + scope.cancel() preserves result without overriding."""
+    from multiloop._cancel import MOVE_ON
+
+    async def _run_plain() -> str:
+        async with CancelScope() as s:
+            val = "ok-plain"
+            s.cancel()
+            return val
+
+    assert await _run_plain() == "ok-plain"
+
+    loop = asyncio.get_running_loop()
+    async with CancelScope(deadline=loop.time() + 60.0) as move_scope:
+        move_scope._mode = MOVE_ON
+        res = "ok-move"
+        move_scope.cancel()
+    assert res == "ok-move"
+    assert move_scope.cancel_called is True
+    assert move_scope.cancelled_caught is False
+
+    async with fail_after(60.0) as fail_scope:
+        res_fail = "ok-fail"
+        fail_scope.cancel()
+    assert res_fail == "ok-fail"
+    assert fail_scope.cancel_called is True
+    assert fail_scope.cancelled_caught is False

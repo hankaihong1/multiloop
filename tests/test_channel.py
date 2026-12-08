@@ -1674,3 +1674,74 @@ def test_raw_async_channel_negative_maxsize_raises_value_error() -> None:
 
     with pytest.raises(ValueError, match="maxsize must be >= 0"):
         RawAsyncChannel(-1)
+
+
+@pytest.mark.asyncio
+async def test_channel_send_same_tick_wakeup_and_timeout_does_not_commit() -> None:
+    """Same-tick slot wakeup + timeout must not commit payload before raising TimeoutError."""
+    ch = Channel(maxsize=1)
+    assert ch.try_send("init") is True
+    loop = asyncio.get_running_loop()
+
+    async def blocked_send_with_timeout() -> None:
+        await ch.send("payload_timed_out", timeout=0.005)
+
+    async def queued_putter() -> None:
+        await ch.send("payload_forwarded")
+
+    t_timeout = asyncio.create_task(blocked_send_with_timeout())
+    await wait_all_tasks_blocked()
+    t_next = asyncio.create_task(queued_putter())
+    await wait_all_tasks_blocked()
+
+    # Free one slot AND stall this tick past the 5ms deadline so both fut.set_result
+    # and fail_after timer fire before t_timeout's Task.__step resumes.
+    def _free_slot_and_stall() -> None:
+        assert ch.try_recv() == "init"
+        time.sleep(0.015)
+
+    loop.call_soon(_free_slot_and_stall)
+
+    with pytest.raises(TimeoutError):
+        await t_timeout
+
+    await asyncio.wait_for(t_next, timeout=1.0)
+    assert ch.qsize() == 1
+    assert ch.try_recv() == "payload_forwarded"
+
+
+@pytest.mark.asyncio
+async def test_channel_recv_same_tick_wakeup_and_timeout_does_not_lose_item() -> None:
+    """Same-tick item delivery + timeout must preserve the item for buffering/next getter."""
+    ch = Channel(maxsize=1)
+    loop = asyncio.get_running_loop()
+
+    # Case 1: Single getter times out on same tick -> item stays buffered in channel
+    t_single = asyncio.create_task(ch.recv(timeout=0.005))
+    await wait_all_tasks_blocked()
+
+    def _deliver_single_and_stall() -> None:
+        assert ch.try_send("single_item") is True
+        time.sleep(0.015)
+
+    loop.call_soon(_deliver_single_and_stall)
+    with pytest.raises(TimeoutError):
+        await t_single
+    assert ch.qsize() == 1
+    assert ch.try_recv() == "single_item"
+
+    # Case 2: Second getter waiting -> item is forwarded to second getter
+    t_g1 = asyncio.create_task(ch.recv(timeout=0.005))
+    await wait_all_tasks_blocked()
+    t_g2 = asyncio.create_task(ch.recv())
+    await wait_all_tasks_blocked()
+
+    def _deliver_fwd_and_stall() -> None:
+        assert ch.try_send("forwarded_item") is True
+        time.sleep(0.015)
+
+    loop.call_soon(_deliver_fwd_and_stall)
+    with pytest.raises(TimeoutError):
+        await t_g1
+    assert await asyncio.wait_for(t_g2, timeout=1.0) == "forwarded_item"
+    assert ch.qsize() == 0

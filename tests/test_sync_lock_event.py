@@ -3,12 +3,13 @@
 import asyncio
 import gc
 import threading
+import time
 import weakref
 from typing import Any
 
 import pytest
 
-from multiloop import Event, Lock
+from multiloop import Event, Lock, Semaphore, TimeoutError, fail_after
 from multiloop._cancel import _task_token
 from multiloop.testing import wait_all_tasks_blocked
 
@@ -760,3 +761,69 @@ async def test_lock_owner_cross_thread_never_calls_done() -> None:
     assert not foreign_errors
     assert all(tid == foreign_thread.ident for tid in done_call_threads)
     assert not lock.locked
+
+
+@pytest.mark.asyncio
+async def test_lock_and_semaphore_same_tick_wakeup_and_timeout_forward_cleanly() -> None:
+    """Same-tick grant wakeup + fail_after expiry must roll back / forward Lock and Semaphore permits."""
+    loop = asyncio.get_running_loop()
+
+    # 1. Lock
+    lock = Lock()
+    await lock.acquire()
+
+    async def lock_waiter_timeout() -> None:
+        async with fail_after(0.005), lock:
+            pytest.fail("timed-out lock waiter must not acquire ownership")
+
+    async def lock_waiter_next() -> str:
+        async with lock:
+            return "got_lock"
+
+    lt1 = asyncio.create_task(lock_waiter_timeout())
+    await wait_all_tasks_blocked()
+    lt2 = asyncio.create_task(lock_waiter_next())
+    await wait_all_tasks_blocked()
+
+    cur_task = asyncio.current_task()
+    assert cur_task is not None
+    cur_tok = _task_token(cur_task)
+
+    def _raw_release_lock_and_stall() -> None:
+        lock._raw.release(cur_tok)
+        time.sleep(0.015)
+
+    loop.call_soon(_raw_release_lock_and_stall)
+
+    with pytest.raises(TimeoutError):
+        await lt1
+    assert await asyncio.wait_for(lt2, timeout=1.0) == "got_lock"
+    assert lock.locked is False
+
+    # 2. Semaphore
+    sem = Semaphore(1)
+    assert sem.try_acquire() is True
+
+    async def sem_waiter_timeout() -> None:
+        async with fail_after(0.005), sem:
+            pytest.fail("timed-out semaphore waiter must not claim permit")
+
+    async def sem_waiter_next() -> str:
+        async with sem:
+            return "got_sem"
+
+    st1 = asyncio.create_task(sem_waiter_timeout())
+    await wait_all_tasks_blocked()
+    st2 = asyncio.create_task(sem_waiter_next())
+    await wait_all_tasks_blocked()
+
+    def _release_sem_and_stall() -> None:
+        sem.release()
+        time.sleep(0.015)
+
+    loop.call_soon(_release_sem_and_stall)
+
+    with pytest.raises(TimeoutError):
+        await st1
+    assert await asyncio.wait_for(st2, timeout=1.0) == "got_sem"
+    assert sem.value == 1
