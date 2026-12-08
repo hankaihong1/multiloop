@@ -15,7 +15,7 @@ pub(crate) struct WaitGroupInner {
 impl WaitGroupInner {
     fn alloc_id(&mut self) -> WaiterId {
         let id = self.next_waiter_id;
-        self.next_waiter_id = self.next_waiter_id.wrapping_add(1);
+        self.next_waiter_id = self.next_waiter_id.wrapping_add(1).max(1);
         id
     }
 }

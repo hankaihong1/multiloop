@@ -17,13 +17,16 @@ _RawAsyncRWMutex = _try_import_rust_class("multiloop._multiloop_core", "RawAsync
 class _ReadLockGuard(AbstractAsyncContextManager[None]):
     """Zero-generator async context guard for :meth:`AsyncRWMutex.reader`."""
 
-    __slots__ = ("_raw", "_task_token")
+    __slots__ = ("_raw", "_state", "_task_token")
 
     def __init__(self, raw: Any) -> None:
         self._raw = raw
         self._task_token: int = 0
+        self._state: int = 0  # 0=init, 1=active, 2=exited
 
     async def __aenter__(self) -> None:
+        if self._state != 0:
+            raise RuntimeError("AsyncRWMutex read guard cannot be reused")
         task = asyncio.current_task()
         if task is None:
             raise RuntimeError("reader() must be used inside an active asyncio task")
@@ -31,6 +34,7 @@ class _ReadLockGuard(AbstractAsyncContextManager[None]):
         token = _task_token(task)
         if self._raw.try_acquire_read_task(token):
             self._task_token = token
+            self._state = 1
             return
 
         loop = asyncio.get_running_loop()
@@ -44,6 +48,7 @@ class _ReadLockGuard(AbstractAsyncContextManager[None]):
                 raise
             self._raw.claim_read_ticket(ticket_id)
         self._task_token = token
+        self._state = 1
 
     async def __aexit__(
         self,
@@ -51,19 +56,28 @@ class _ReadLockGuard(AbstractAsyncContextManager[None]):
         exc_val: BaseException | None,
         exc_tb: Any,
     ) -> None:
+        if self._state != 1:
+            raise RuntimeError("AsyncRWMutex read guard is not active or already exited")
+        task = asyncio.current_task()
+        if task is None or _task_token(task) != self._task_token:
+            raise RuntimeError("AsyncRWMutex read guard must be exited by the acquiring task")
+        self._state = 2
         self._raw.release_read_task(self._task_token)
 
 
 class _WriteLockGuard(AbstractAsyncContextManager[None]):
     """Zero-generator async context guard for :meth:`AsyncRWMutex.writer`."""
 
-    __slots__ = ("_raw", "_task_token")
+    __slots__ = ("_raw", "_state", "_task_token")
 
     def __init__(self, raw: Any) -> None:
         self._raw = raw
         self._task_token: int = 0
+        self._state: int = 0  # 0=init, 1=active, 2=exited
 
     async def __aenter__(self) -> None:
+        if self._state != 0:
+            raise RuntimeError("AsyncRWMutex write guard cannot be reused")
         task = asyncio.current_task()
         if task is None:
             raise RuntimeError("writer() must be used inside an active asyncio task")
@@ -71,6 +85,7 @@ class _WriteLockGuard(AbstractAsyncContextManager[None]):
         token = _task_token(task)
         if self._raw.try_acquire_write_task(token):
             self._task_token = token
+            self._state = 1
             return
 
         loop = asyncio.get_running_loop()
@@ -83,6 +98,7 @@ class _WriteLockGuard(AbstractAsyncContextManager[None]):
                 self._raw.cancel_write_ticket(token, ticket_id)
                 raise
         self._task_token = token
+        self._state = 1
 
     async def __aexit__(
         self,
@@ -90,6 +106,12 @@ class _WriteLockGuard(AbstractAsyncContextManager[None]):
         exc_val: BaseException | None,
         exc_tb: Any,
     ) -> None:
+        if self._state != 1:
+            raise RuntimeError("AsyncRWMutex write guard is not active or already exited")
+        task = asyncio.current_task()
+        if task is None or _task_token(task) != self._task_token:
+            raise RuntimeError("AsyncRWMutex write guard must be exited by the acquiring task")
+        self._state = 2
         self._raw.release_write_task(self._task_token)
 
 

@@ -155,64 +155,64 @@ async def test_semaphore_fifo_order():
 @pytest.mark.asyncio
 async def test_capacity_limiter_acquire_release():
     """Basic acquire/release on CapacityLimiter."""
-    limiter = CapacityLimiter(2.0)
-    assert limiter.total_tokens == 2.0
-    assert limiter.available_tokens == 2.0
-    assert limiter.borrowed_tokens == 0.0
+    limiter = CapacityLimiter(2)
+    assert limiter.total_tokens == 2
+    assert limiter.available_tokens == 2
+    assert limiter.borrowed_tokens == 0
 
     await limiter.acquire()
-    assert limiter.available_tokens == 1.0
-    assert limiter.borrowed_tokens == 1.0
+    assert limiter.available_tokens == 1
+    assert limiter.borrowed_tokens == 1
 
     await limiter.acquire()
-    assert limiter.available_tokens == 0.0
-    assert limiter.borrowed_tokens == 2.0
+    assert limiter.available_tokens == 0
+    assert limiter.borrowed_tokens == 2
 
     limiter.release()
-    assert limiter.available_tokens == 1.0
+    assert limiter.available_tokens == 1
 
 
 @pytest.mark.asyncio
 async def test_capacity_limiter_try_acquire():
     """try_acquire() borrows a token if under capacity, returns False when full."""
-    limiter = CapacityLimiter(2.0)
+    limiter = CapacityLimiter(2)
     assert limiter.try_acquire() is True
-    assert limiter.borrowed_tokens == 1.0
+    assert limiter.borrowed_tokens == 1
     assert limiter.try_acquire() is True
-    assert limiter.borrowed_tokens == 2.0
+    assert limiter.borrowed_tokens == 2
     assert limiter.try_acquire() is False
-    assert limiter.borrowed_tokens == 2.0
+    assert limiter.borrowed_tokens == 2
 
     limiter.release()
-    assert limiter.borrowed_tokens == 1.0
+    assert limiter.borrowed_tokens == 1
     assert limiter.try_acquire() is True
-    assert limiter.borrowed_tokens == 2.0
+    assert limiter.borrowed_tokens == 2
 
 
 @pytest.mark.asyncio
 async def test_capacity_limiter_dynamic_total():
     """Changing total_tokens allows new acquires."""
-    limiter = CapacityLimiter(1.0)
+    limiter = CapacityLimiter(1)
     await limiter.acquire()
-    assert limiter.available_tokens == 0.0
+    assert limiter.available_tokens == 0
 
     # Increase budget — now another acquire should succeed
-    limiter.total_tokens = 3.0
-    assert limiter.total_tokens == 3.0
-    assert limiter.available_tokens == 2.0  # 3 - 1 borrowed
+    limiter.total_tokens = 3
+    assert limiter.total_tokens == 3
+    assert limiter.available_tokens == 2  # 3 - 1 borrowed
 
     await limiter.acquire()
-    assert limiter.available_tokens == 1.0
-    assert limiter.borrowed_tokens == 2.0
+    assert limiter.available_tokens == 1
+    assert limiter.borrowed_tokens == 2
 
 
 @pytest.mark.asyncio
 async def test_capacity_limiter_context_manager():
     """async with limiter: works."""
-    limiter = CapacityLimiter(1.0)
+    limiter = CapacityLimiter(1)
     async with limiter:
-        assert limiter.available_tokens == 0.0
-    assert limiter.available_tokens == 1.0
+        assert limiter.available_tokens == 0
+    assert limiter.available_tokens == 1
 
 
 # ---------------------------------------------------------------------------
@@ -227,13 +227,13 @@ async def test_capacity_limiter_concurrent_total_tokens():
     Post-fix: the _total_lock protects the setter so that simultaneous
     reads/writes from multiple threads produce consistent values.
     """
-    limiter = CapacityLimiter(10.0)
+    limiter = CapacityLimiter(10)
     errors: list[Exception] = []
 
     def mutate_total() -> None:
         try:
             for i in range(100):
-                limiter.total_tokens = float(5 + (i % 10))
+                limiter.total_tokens = 5 + (i % 10)
                 # Read back immediately — must be consistent.
                 _ = limiter.total_tokens
                 _ = limiter.available_tokens
@@ -331,23 +331,23 @@ def test_limiter_overrelease_keeps_borrowed():
 
 
 @pytest.mark.asyncio
-async def test_limiter_fractional_lt_one():
-    """total_tokens in (0,1) is a capacity-0 gate —
-    pre-fix it crashed with ValueError from Semaphore(int(0.5)) == Semaphore(0)."""
-    limiter = CapacityLimiter(0.5)
-    assert limiter.total_tokens == 0.5
-    assert limiter.total_capacity == 0
-    assert limiter.available_tokens == 0.5
-    assert limiter.available_capacity == 0
-    with pytest.raises(asyncio.TimeoutError):
-        await asyncio.wait_for(limiter.acquire(), timeout=0.2)
-    limiter.total_tokens = 1.5
-    assert limiter.total_capacity == 1
-    assert limiter.available_capacity == 1
-    await asyncio.wait_for(limiter.acquire(), timeout=1.0)
-    assert limiter.available_capacity == 0
-    limiter.release()
-    assert limiter.available_capacity == 1
+async def test_limiter_rejects_non_int_and_non_positive():
+    """v0.2.0: CapacityLimiter accepts strictly integer total_tokens >= 1."""
+    for bad_type in (0.5, 2.5, True, False):
+        with pytest.raises(TypeError):
+            CapacityLimiter(bad_type)  # type: ignore[arg-type]
+    for bad_val in (0, -1):
+        with pytest.raises(ValueError):
+            CapacityLimiter(bad_val)
+
+    limiter = CapacityLimiter(1)
+    with pytest.raises(TypeError):
+        limiter.total_tokens = 1.5  # type: ignore[assignment]
+    with pytest.raises(TypeError):
+        limiter.total_tokens = True  # type: ignore[assignment]
+    with pytest.raises(ValueError):
+        limiter.total_tokens = 0
+    assert limiter.total_tokens == 1
 
 
 def test_semaphore_max_value_consistent_after_resize():
@@ -356,11 +356,11 @@ def test_semaphore_max_value_consistent_after_resize():
     can never be observed as a torn value."""
     s = Semaphore(2)
     assert s.max_value == 2
-    limiter = CapacityLimiter(1.0)
-    limiter.total_tokens = 5.0
-    assert int(limiter.total_tokens) == 5
-    limiter.total_tokens = 2.5
-    assert int(limiter.total_tokens) == 2
+    limiter = CapacityLimiter(1)
+    limiter.total_tokens = 5
+    assert limiter.total_tokens == 5
+    limiter.total_tokens = 2
+    assert limiter.total_tokens == 2
 
 
 # ---------------------------------------------------------------------------
@@ -375,20 +375,20 @@ async def test_capacity_limiter_downscale_convergence() -> None:
     for _ in range(4):
         await limiter.acquire()
 
-    assert limiter.borrowed_tokens == 4.0
+    assert limiter.borrowed_tokens == 4
 
     # Downscale from 4 to 2
-    limiter.total_tokens = 2.0
-    assert limiter.total_tokens == 2.0
-    assert limiter.borrowed_tokens == 4.0
-    assert limiter.available_tokens == -2.0
+    limiter.total_tokens = 2
+    assert limiter.total_tokens == 2
+    assert limiter.borrowed_tokens == 4
+    assert limiter.available_tokens == -2
 
     # Task 1 releases its token.
     # Because borrowed (4) > total (2), this returned token MUST be absorbed.
     # borrowed becomes 3, available becomes -1, and no new task should be able to acquire.
     limiter.release()
-    assert limiter.borrowed_tokens == 3.0
-    assert limiter.available_tokens == -1.0
+    assert limiter.borrowed_tokens == 3
+    assert limiter.available_tokens == -1
 
     # Verify that a new task CANNOT acquire immediately while still in deficit (borrowed 3 >= total 2)
     with pytest.raises(asyncio.TimeoutError):
@@ -396,8 +396,8 @@ async def test_capacity_limiter_downscale_convergence() -> None:
 
     # Task 2 releases its token -> borrowed becomes 2, available becomes 0 (deficit cleared)
     limiter.release()
-    assert limiter.borrowed_tokens == 2.0
-    assert limiter.available_tokens == 0.0
+    assert limiter.borrowed_tokens == 2
+    assert limiter.available_tokens == 0
 
     # Still at capacity (borrowed 2 == total 2), new acquire must still block
     with pytest.raises(asyncio.TimeoutError):
@@ -405,17 +405,17 @@ async def test_capacity_limiter_downscale_convergence() -> None:
 
     # Task 3 releases its token -> borrowed becomes 1, available becomes 1
     limiter.release()
-    assert limiter.borrowed_tokens == 1.0
-    assert limiter.available_tokens == 1.0
+    assert limiter.borrowed_tokens == 1
+    assert limiter.available_tokens == 1
 
     # Now a new task CAN acquire
     await asyncio.wait_for(limiter.acquire(), timeout=0.2)
-    assert limiter.borrowed_tokens == 2.0
+    assert limiter.borrowed_tokens == 2
 
     # Clean up
     limiter.release()
     limiter.release()
-    assert limiter.borrowed_tokens == 0.0
+    assert limiter.borrowed_tokens == 0
 
 
 @pytest.mark.asyncio
@@ -425,16 +425,16 @@ async def test_capacity_limiter_upscale_during_deficit_does_not_overmint() -> No
     for _ in range(8):
         await limiter.acquire()
 
-    assert limiter.borrowed_tokens == 8.0
+    assert limiter.borrowed_tokens == 8
 
     # Downscale to 2: deficit is 8 - 2 = 6
-    limiter.total_tokens = 2.0
-    assert limiter.available_tokens == -6.0
+    limiter.total_tokens = 2
+    assert limiter.available_tokens == -6
 
     # Upscale to 4: new deficit is 8 - 4 = 4.
     # Since borrowed (8) is still > new_total (4), NO permits should be minted into the semaphore!
-    limiter.total_tokens = 4.0
-    assert limiter.available_tokens == -4.0
+    limiter.total_tokens = 4
+    assert limiter.available_tokens == -4
 
     # A new task must NOT be able to acquire because borrowed (8) > total (4)
     with pytest.raises(asyncio.TimeoutError):
@@ -444,8 +444,8 @@ async def test_capacity_limiter_upscale_during_deficit_does_not_overmint() -> No
     for _ in range(4):
         limiter.release()
 
-    assert limiter.borrowed_tokens == 4.0
-    assert limiter.available_tokens == 0.0
+    assert limiter.borrowed_tokens == 4
+    assert limiter.available_tokens == 0
 
     # At capacity (borrowed 4 == total 4), acquire still blocks
     with pytest.raises(asyncio.TimeoutError):
@@ -453,17 +453,17 @@ async def test_capacity_limiter_upscale_during_deficit_does_not_overmint() -> No
 
     # Release 1 more token -> borrowed becomes 3, available becomes 1
     limiter.release()
-    assert limiter.borrowed_tokens == 3.0
-    assert limiter.available_tokens == 1.0
+    assert limiter.borrowed_tokens == 3
+    assert limiter.available_tokens == 1
 
     # Now acquire succeeds
     await asyncio.wait_for(limiter.acquire(), timeout=0.2)
-    assert limiter.borrowed_tokens == 4.0
+    assert limiter.borrowed_tokens == 4
 
     # Clean up
     for _ in range(4):
         limiter.release()
-    assert limiter.borrowed_tokens == 0.0
+    assert limiter.borrowed_tokens == 0
 
 
 @pytest.mark.asyncio
@@ -532,15 +532,15 @@ async def test_cancellation_storm_capacity_limiter() -> None:
     assert limiter._raw.waiter_count() == 0
 
     total, avail, borrowed = limiter.snapshot()
-    assert total == 1.0
-    assert avail == 0.0
-    assert borrowed == 1.0
+    assert total == 1
+    assert avail == 0
+    assert borrowed == 1
 
     limiter.release()
     total, avail, borrowed = limiter.snapshot()
-    assert total == 1.0
-    assert avail == 1.0
-    assert borrowed == 0.0
+    assert total == 1
+    assert avail == 1
+    assert borrowed == 0
 
 
 @pytest.mark.asyncio
@@ -574,7 +574,7 @@ async def test_repro_semaphore_and_limiter_double_cancel_no_ghost_permit() -> No
 
     limiter = CapacityLimiter(1)
     await limiter.acquire()
-    assert limiter.borrowed_tokens == 1.0
+    assert limiter.borrowed_tokens == 1
 
     async def doomed_lim() -> None:
         try:
@@ -591,7 +591,111 @@ async def test_repro_semaphore_and_limiter_double_cancel_no_ghost_permit() -> No
 
     t2.cancel()
     await t2
-    # Borrowed token is STILL held by main task; borrowed_tokens must remain 1.0
-    assert limiter.borrowed_tokens == 1.0
+    # Borrowed token is STILL held by main task; borrowed_tokens must remain 1
+    assert limiter.borrowed_tokens == 1
     limiter.release()
-    assert limiter.borrowed_tokens == 0.0
+    assert limiter.borrowed_tokens == 0
+
+
+@pytest.mark.asyncio
+async def test_semaphore_overrelease_with_queued_waiter_never_breaches_max_value() -> None:
+    """Semaphore Option A: releasing without borrowed permits raises even when waiters are queued."""
+    sem = Semaphore(1)
+    assert sem._raw.borrowed() == 0
+
+    await sem.acquire()
+    assert sem._raw.borrowed() == 1
+
+    acquired_two = False
+
+    async def waiter() -> None:
+        nonlocal acquired_two
+        async with sem:
+            acquired_two = True
+
+    t = asyncio.create_task(waiter())
+    await wait_all_tasks_blocked()
+    assert sem._raw.waiter_count() == 1
+
+    # Normal release transfers the single borrowed token to waiter
+    sem.release()
+    await asyncio.wait_for(t, timeout=1.0)
+    assert acquired_two is True
+    assert sem._raw.borrowed() == 0
+    assert sem.value == 1
+    with pytest.raises(ValueError, match="Semaphore released too many times"):
+        sem.release()
+
+
+@pytest.mark.asyncio
+async def test_semaphore_zero_with_queued_waiter_release_raises() -> None:
+    """Semaphore(0) with queued waiters must still reject release() atomically."""
+    sem = Semaphore(0)
+    woke = False
+
+    async def blocked_waiter() -> None:
+        nonlocal woke
+        await sem.acquire()
+        woke = True
+
+    t = asyncio.create_task(blocked_waiter())
+    await wait_all_tasks_blocked()
+    assert sem._raw.waiter_count() == 1
+
+    with pytest.raises(ValueError, match="Semaphore released too many times"):
+        sem.release()
+    assert sem.value == 0
+    assert sem._raw.borrowed() == 0
+    assert not woke
+
+    t.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t
+
+
+@pytest.mark.asyncio
+@pytest.mark.free_threading
+async def test_semaphore_multithread_option_a_conservation() -> None:
+    """Concurrent multi-thread Semaphore acquire/release preserves 0 <= borrowed <= max_value."""
+    from multiloop import EventLoopThreadPool
+
+    max_permits = 2
+    sem = Semaphore(max_permits)
+    in_cs = 0
+    max_observed = 0
+    cs_lock = threading.Lock()
+
+    async def worker(rounds: int) -> None:
+        nonlocal in_cs, max_observed
+        for _ in range(rounds):
+            async with sem:
+                assert sem._raw.borrowed() <= max_permits
+                with cs_lock:
+                    in_cs += 1
+                    max_observed = max(max_observed, in_cs)
+                    assert in_cs <= max_permits
+                await asyncio.sleep(0)
+                with cs_lock:
+                    in_cs -= 1
+
+    async with EventLoopThreadPool(num_threads=4) as pool:
+        futs = [pool.submit(worker, 25) for _ in range(8)]
+        await asyncio.gather(*futs)
+
+    assert max_observed <= max_permits
+    assert sem._raw.borrowed() == 0
+    assert sem.value == max_permits
+    with pytest.raises(ValueError, match="Semaphore released too many times"):
+        sem.release()
+
+
+def test_semaphore_constructor_rejects_bool_float_and_negative() -> None:
+    """Semaphore(max_value) rejects booleans/non-ints with TypeError and negatives with ValueError."""
+    with pytest.raises(TypeError, match="max_value must be an integer"):
+        Semaphore(True)
+    with pytest.raises(TypeError, match="max_value must be an integer"):
+        Semaphore(False)
+    with pytest.raises(TypeError, match="max_value must be an integer"):
+        Semaphore(1.5)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        Semaphore(-1)

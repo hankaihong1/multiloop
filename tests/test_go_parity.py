@@ -363,30 +363,15 @@ async def test_async_wait_group_holding() -> None:
 
 
 @pytest.mark.asyncio
-async def test_async_wait_group_wrap() -> None:
-    """AsyncWaitGroup.wrap wraps callables and tracks execution."""
-    wg = AsyncWaitGroup()
-
-    async def async_worker(x: int) -> int:
-        await asyncio.sleep(0.01)
-        return x * 2
-
-    res = await wg.wrap(async_worker)(21)
-    assert res == 42
-    await asyncio.wait_for(wg.wait(), timeout=0.1)
-
-
-@pytest.mark.asyncio
 async def test_async_wait_group_track_unawaited_and_invalid() -> None:
-    """AsyncWaitGroup.track/wrap reject invalid targets and protect against leaked/closed coroutines."""
+    """AsyncWaitGroup.track rejects invalid targets and protects against leaked/closed coroutines."""
     import gc
     import warnings
 
     wg = AsyncWaitGroup()
+    assert not hasattr(wg, "wrap")
     with pytest.raises(TypeError):
         wg.track(12345)  # type: ignore[arg-type]
-    with pytest.raises(TypeError):
-        wg.wrap(12345)  # type: ignore[arg-type]
     await asyncio.wait_for(wg.wait(), timeout=0.1)
 
     async def sample_coro() -> int:
@@ -433,16 +418,20 @@ async def test_rwmutex_cancel_cleanup_leak() -> None:
     """Cancelled reader holder completes release path so queued writer is admitted."""
     rw = AsyncRWMutex()
     entered = asyncio.Event()
+    writer_acquired = asyncio.Event()
 
     async def holder() -> None:
         async with rw.reader():
             entered.set()
             await asyncio.Event().wait()
 
+    async def writer_task() -> None:
+        async with rw.writer():
+            writer_acquired.set()
+
     h = asyncio.create_task(holder())
     await entered.wait()
-    w_cm = rw.writer()
-    w = asyncio.create_task(w_cm.__aenter__())
+    w = asyncio.create_task(writer_task())
     await asyncio.sleep(0.01)
 
     h.cancel()
@@ -451,7 +440,7 @@ async def test_rwmutex_cancel_cleanup_leak() -> None:
 
     async with asyncio.timeout(1.0):
         await w
-    await w_cm.__aexit__(None, None, None)
+    assert writer_acquired.is_set()
     assert rw._readers == 0  # type: ignore[attr-defined]
 
 
@@ -522,7 +511,8 @@ async def test_rwmutex_cancelled_waiter_preserves_holder_and_grants() -> None:
     assert rw._writer is False
 
     # 3. Reader cancelled immediately after release_write() grants read permit
-    await w1_cm.__aenter__()
+    w2_cm = rw.writer()
+    await w2_cm.__aenter__()
 
     async def next_reader() -> None:
         async with rw.reader():
@@ -531,7 +521,7 @@ async def test_rwmutex_cancelled_waiter_preserves_holder_and_grants() -> None:
     t_r = asyncio.create_task(next_reader())
     await asyncio.sleep(0.01)
     t_r.cancel()
-    await w1_cm.__aexit__(None, None, None)
+    await w2_cm.__aexit__(None, None, None)
     with pytest.raises(asyncio.CancelledError):
         await t_r
     assert rw._readers == 0
@@ -941,3 +931,65 @@ async def test_rwmutex_stale_ticket_cancel_idempotency() -> None:
         if not w_task.done():
             w_task.cancel()
         await asyncio.gather(w_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_async_once_unclonable_exception_never_caches_none() -> None:
+    """If cloning a custom exception fails, AsyncOnce must store a fallback error, never None."""
+
+    class UnclonableError(Exception):
+        def __getattr__(self, name: str) -> object:
+            raise RuntimeError(f"broken getattr: {name}")
+
+        def __repr__(self) -> str:
+            raise RuntimeError("broken repr")
+
+    once = AsyncOnce()
+
+    async def fail_fn() -> str:
+        raise UnclonableError("bad")
+
+    with pytest.raises(UnclonableError):
+        await once.do(fail_fn)
+
+    # Subsequent callers MUST observe an exception (never silently return None)
+    with pytest.raises(RuntimeError, match="AsyncOnce execution failed"):
+        await once.do(lambda: "should_not_run")
+
+
+def test_async_waitgroup_add_rejects_bool_and_float() -> None:
+    """AsyncWaitGroup.add rejects booleans and non-integer deltas with TypeError."""
+    wg = AsyncWaitGroup()
+    with pytest.raises(TypeError, match="delta must be an integer"):
+        wg.add(True)
+    with pytest.raises(TypeError, match="delta must be an integer"):
+        wg.add(False)
+    with pytest.raises(TypeError, match="delta must be an integer"):
+        wg.add(1.5)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_rwmutex_guard_wrong_task_or_reused_exit_raises() -> None:
+    """AsyncRWMutex guards reject cross-task exit and guard reuse (T4)."""
+    rw = AsyncRWMutex()
+
+    read_guard = rw.reader()
+    async with read_guard:
+        pass
+    with pytest.raises(RuntimeError, match="reused"):
+        async with read_guard:
+            pass
+
+    write_guard = rw.writer()
+    await write_guard.__aenter__()
+
+    async def wrong_task_exit() -> None:
+        await write_guard.__aexit__(None, None, None)
+
+    with pytest.raises(RuntimeError, match="acquiring task"):
+        await asyncio.create_task(wrong_task_exit())
+
+    # Clean exit from the true acquiring task releases cleanly
+    await write_guard.__aexit__(None, None, None)
+    async with rw.writer():
+        pass

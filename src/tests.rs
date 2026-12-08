@@ -81,7 +81,7 @@ fn test_waitgroup_unregister_waiter() {
 #[test]
 fn test_channel_try_send_recv() {
     Python::attach(|py| {
-        let ch = Bound::new(py, RawAsyncChannel::new(0)).unwrap(); // unbounded channel
+        let ch = Bound::new(py, RawAsyncChannel::new(0).unwrap()).unwrap(); // unbounded channel
         let item: Py<PyAny> = py.None();
         let send_result = RawAsyncChannel::try_send(&ch, py, item);
         assert!(send_result.is_ok(), "try_send should succeed");
@@ -95,7 +95,7 @@ fn test_channel_try_send_recv() {
 #[test]
 fn test_channel_close_then_recv() {
     Python::attach(|py| {
-        let ch = Bound::new(py, RawAsyncChannel::new(0)).unwrap(); // unbounded channel
+        let ch = Bound::new(py, RawAsyncChannel::new(0).unwrap()).unwrap(); // unbounded channel
         RawAsyncChannel::close(&ch, py).unwrap();
         assert!(ch.get().is_drained());
         // After close, try_recv on an empty channel returns Err.
@@ -173,7 +173,7 @@ fn test_nativeworkerpool_shutdown_drain_is_drained() {
 #[test]
 fn test_channel_bounded_full_and_fifo() {
     Python::attach(|py| {
-        let ch = Bound::new(py, RawAsyncChannel::new(2)).unwrap();
+        let ch = Bound::new(py, RawAsyncChannel::new(2).unwrap()).unwrap();
         assert_eq!(ch.get().qsize(), 0);
         let item1: Py<PyAny> = pyo3::types::PyInt::new(py, 10).into_any().unbind();
         let item2: Py<PyAny> = pyo3::types::PyInt::new(py, 20).into_any().unbind();
@@ -212,7 +212,7 @@ fn test_channel_bounded_full_and_fifo() {
 #[test]
 fn test_channel_drain_after_close() {
     Python::attach(|py| {
-        let ch = Bound::new(py, RawAsyncChannel::new(0)).unwrap();
+        let ch = Bound::new(py, RawAsyncChannel::new(0).unwrap()).unwrap();
         let item1: Py<PyAny> = pyo3::types::PyString::new(py, "first").into_any().unbind();
         let item2: Py<PyAny> = pyo3::types::PyString::new(py, "second").into_any().unbind();
         RawAsyncChannel::try_send(&ch, py, item1).unwrap();
@@ -329,7 +329,7 @@ fn test_atomicmetrics_concurrent_multiworker() {
 #[test]
 fn test_raw_async_channel_send_recv_basic() {
     Python::attach(|py| {
-        let ch = Bound::new(py, RawAsyncChannel::new(0)).unwrap();
+        let ch = Bound::new(py, RawAsyncChannel::new(0).unwrap()).unwrap();
         assert_eq!(ch.get().qsize(), 0);
         assert!(ch.get().empty());
         assert!(!ch.get().full());
@@ -354,7 +354,7 @@ fn test_raw_async_channel_send_recv_basic() {
 #[test]
 fn test_raw_async_channel_bounded_full_and_drain() {
     Python::attach(|py| {
-        let ch = Bound::new(py, RawAsyncChannel::new(2)).unwrap();
+        let ch = Bound::new(py, RawAsyncChannel::new(2).unwrap()).unwrap();
         assert_eq!(ch.get().maxsize(), 2);
         let item1: Py<PyAny> = pyo3::types::PyInt::new(py, 10).into_any().unbind();
         let item2: Py<PyAny> = pyo3::types::PyInt::new(py, 20).into_any().unbind();
@@ -388,7 +388,7 @@ fn test_raw_async_channel_bounded_full_and_drain() {
 #[test]
 fn test_raw_async_channel_register_unregister_getter() {
     Python::attach(|py| {
-        let ch = Bound::new(py, RawAsyncChannel::new(0)).unwrap();
+        let ch = Bound::new(py, RawAsyncChannel::new(0).unwrap()).unwrap();
         let loop_obj = py.None();
         let fut = py.None();
 
@@ -429,7 +429,7 @@ fn test_raw_async_channel_register_unregister_getter() {
 #[test]
 fn test_raw_async_channel_register_unregister_putter() {
     Python::attach(|py| {
-        let ch = Bound::new(py, RawAsyncChannel::new(1)).unwrap();
+        let ch = Bound::new(py, RawAsyncChannel::new(1).unwrap()).unwrap();
         let item: Py<PyAny> = pyo3::types::PyInt::new(py, 1).into_any().unbind();
         RawAsyncChannel::try_send(&ch, py, item).unwrap();
         assert!(ch.get().full());
@@ -469,7 +469,7 @@ fn test_raw_async_channel_register_unregister_putter() {
 #[test]
 fn test_raw_async_channel_select_watcher_and_forwarding() {
     Python::attach(|py| {
-        let ch = Bound::new(py, RawAsyncChannel::new(0)).unwrap();
+        let ch = Bound::new(py, RawAsyncChannel::new(0).unwrap()).unwrap();
         let loop_obj = py.None();
         let fut = py.None();
         let globals = pyo3::types::PyDict::new(py);
@@ -515,7 +515,7 @@ fn test_raw_async_channel_select_watcher_and_forwarding() {
 #[test]
 fn test_raw_async_channel_close_wakes_all() {
     Python::attach(|py| {
-        let ch = Bound::new(py, RawAsyncChannel::new(1)).unwrap();
+        let ch = Bound::new(py, RawAsyncChannel::new(1).unwrap()).unwrap();
         let loop_obj = py.None();
         let fut1 = py.None();
         let fut2 = py.None();
@@ -555,7 +555,7 @@ fn test_raw_async_channel_close_wakes_all() {
         let ch_weak = pyo3::types::PyWeakrefReference::new(&dummy)
             .unwrap()
             .unbind();
-        let empty_ch = Bound::new(py, RawAsyncChannel::new(1)).unwrap();
+        let empty_ch = Bound::new(py, RawAsyncChannel::new(1).unwrap()).unwrap();
         let t2 = empty_ch
             .get()
             .register_select_watcher_ticket(loop_obj, fut2, ch_weak)
@@ -583,7 +583,7 @@ fn test_raw_async_channel_close_wakes_all() {
 fn test_raw_async_channel_occupied_and_closed_in_flight_requeue() {
     Python::attach(|py| {
         // 1. Bounded capacity conservation across in_flight_getters
-        let ch = Bound::new(py, RawAsyncChannel::new(1)).unwrap();
+        let ch = Bound::new(py, RawAsyncChannel::new(1).unwrap()).unwrap();
         let (gid, _) =
             RawAsyncChannel::register_getter_ticket(&ch, py, py.None(), py.None()).unwrap();
         assert!(gid > 0);
@@ -616,7 +616,7 @@ fn test_raw_async_channel_concurrent_threads() {
     use std::sync::Arc;
     use std::thread;
 
-    let ch = Python::attach(|py| Py::new(py, RawAsyncChannel::new(10)).unwrap());
+    let ch = Python::attach(|py| Py::new(py, RawAsyncChannel::new(10).unwrap()).unwrap());
     let total_items = 200;
     let num_producers = 4;
     let num_consumers = 4;
@@ -774,13 +774,13 @@ fn test_lock_and_rwmutex_ticket_cancel_idempotency() {
         let task_weak = pyo3::types::PyWeakrefReference::new(&task_obj)
             .unwrap()
             .unbind();
-        assert!(lock.try_acquire(42, 1, task_weak).unwrap());
-        assert!(lock.locked(py));
+        assert!(lock.try_acquire(42, task_weak).unwrap());
+        assert!(lock.locked());
         // Stale ticket_id must not release active lock held by task_id 42
         lock.cancel_waiter(py, 42, 999);
-        assert!(lock.locked(py));
+        assert!(lock.locked());
         lock.release(py, 42).unwrap();
-        assert!(!lock.locked(py));
+        assert!(!lock.locked());
 
         let rw = RawAsyncRWMutex::new();
         assert!(rw.try_acquire_write_task(42).unwrap());
@@ -1004,7 +1004,7 @@ fn test_channel_sync_timeout_edge_cases() {
     use std::time::Duration;
 
     Python::attach(|py| {
-        let ch = Bound::new(py, RawAsyncChannel::new(1)).unwrap();
+        let ch = Bound::new(py, RawAsyncChannel::new(1).unwrap()).unwrap();
 
         // NaN and -inf must return PyValueError (even if channel has space/data)
         for bad in [f64::NAN, f64::NEG_INFINITY] {
@@ -1178,10 +1178,10 @@ fn test_channel_gc_traverse_clear_and_reentrancy() {
         // 1. Real cyclic GC collection across buffer, getters, putters, select_watchers, and in_flight_getters
         let globals = pyo3::types::PyDict::new(py);
         {
-            let ch_buf = Py::new(py, RawAsyncChannel::new(4)).unwrap();
-            let ch_wait = Py::new(py, RawAsyncChannel::new(1)).unwrap();
-            let ch_sel = Py::new(py, RawAsyncChannel::new(1)).unwrap();
-            let ch_inf = Py::new(py, RawAsyncChannel::new(1)).unwrap();
+            let ch_buf = Py::new(py, RawAsyncChannel::new(4).unwrap()).unwrap();
+            let ch_wait = Py::new(py, RawAsyncChannel::new(1).unwrap()).unwrap();
+            let ch_sel = Py::new(py, RawAsyncChannel::new(1).unwrap()).unwrap();
+            let ch_inf = Py::new(py, RawAsyncChannel::new(1).unwrap()).unwrap();
             globals.set_item("ch_buf", ch_buf.bind(py)).unwrap();
             globals.set_item("ch_wait", ch_wait.bind(py)).unwrap();
             globals.set_item("ch_sel", ch_sel.bind(py)).unwrap();
@@ -1259,7 +1259,7 @@ survived = [
         );
 
         // 2. Direct __clear__() drops payloads strictly outside the mutex (re-entrant __del__ safe)
-        let ch = Py::new(py, RawAsyncChannel::new(2)).unwrap();
+        let ch = Py::new(py, RawAsyncChannel::new(2).unwrap()).unwrap();
         let globals2 = pyo3::types::PyDict::new(py);
         globals2.set_item("ch", ch.bind(py)).unwrap();
         py.run(
@@ -1382,4 +1382,360 @@ assert len(reentered) == 1
         assert!(pool.bind(py).get().is_closed());
         assert!(pool.bind(py).get().is_drained());
     });
+}
+
+#[test]
+fn test_raw_lock_side_effect_free_observers_and_no_dead_owner_reaping() {
+    Python::attach(|py| {
+        let lock = crate::sync::RawAsyncLock::new();
+        let globals = pyo3::types::PyDict::new(py);
+        py.run(
+            c"
+class LiveLoop:
+    def __init__(self):
+        self.calls = []
+    def call_soon_threadsafe(self, fn, *args):
+        self.calls.append((fn, args))
+class ClosedLoop:
+    def call_soon_threadsafe(self, *args):
+        raise RuntimeError('closed')
+class FakeTask:
+    def done(self):
+        raise AssertionError('owner() must not call .done()')
+class DummyFut:
+    pass
+t1 = FakeTask()
+t2 = FakeTask()
+live_loop = LiveLoop()
+closed_loop = ClosedLoop()
+f1 = DummyFut()
+f2 = DummyFut()
+",
+            Some(&globals),
+            None,
+        )
+        .unwrap();
+
+        let t1 = globals.get_item("t1").unwrap().unwrap();
+        let t2 = globals.get_item("t2").unwrap().unwrap();
+        let w1 = pyo3::types::PyWeakrefReference::new(&t1).unwrap().unbind();
+        let w2 = pyo3::types::PyWeakrefReference::new(&t2).unwrap().unbind();
+        let closed_loop = globals.get_item("closed_loop").unwrap().unwrap().unbind();
+        let live_loop = globals.get_item("live_loop").unwrap().unwrap().unbind();
+        let f1 = globals.get_item("f1").unwrap().unwrap().unbind();
+        let f2 = globals.get_item("f2").unwrap().unwrap().unbind();
+
+        assert!(lock.try_acquire(10, w1).unwrap());
+        assert!(lock.locked());
+        assert!(lock.owner(py).is_some());
+
+        // Drop Python strong reference to t1 and GC: lock MUST remain locked (no dead-owner reaping)
+        globals.del_item("t1").unwrap();
+        drop(t1);
+        py.run(c"import gc; gc.collect()", None, None).unwrap();
+        assert!(lock.locked());
+        assert!(lock.owner(py).is_none());
+
+        // Wrong task cannot release; waiter on closed loop is skipped to live loop on release
+        assert!(lock.release(py, 99).is_err());
+        let tid_closed = lock
+            .acquire_or_register(20, w2.clone_ref(py), closed_loop, f1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tid_closed, 1);
+        let w3 = pyo3::types::PyWeakrefReference::new(&t2).unwrap().unbind();
+        let tid_live = lock
+            .acquire_or_register(30, w3, live_loop.clone_ref(py), f2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tid_live, 2);
+
+        lock.release(py, 10).unwrap();
+        // Closed waiter rolled back, ownership handed off to task 30
+        assert!(lock.locked());
+        assert_eq!(
+            live_loop.bind(py).getattr("calls").unwrap().len().unwrap(),
+            1
+        );
+        lock.release(py, 30).unwrap();
+        assert!(!lock.locked());
+    });
+}
+
+#[test]
+fn test_raw_semaphore_bounded_borrowed_conservation_and_overrelease() {
+    Python::attach(|py| {
+        assert!(crate::sync::RawAsyncSemaphore::new(-1).is_err());
+
+        // Semaphore(0) with a queued waiter must still reject release() (borrowed == 0)
+        let sem0 = crate::sync::RawAsyncSemaphore::new(0).unwrap();
+        assert_eq!(sem0.value(), 0);
+        assert_eq!(sem0.borrowed(), 0);
+        assert!(!sem0.try_acquire());
+        let t0 = sem0.acquire_or_register(py.None(), py.None()).unwrap();
+        assert_eq!(t0, 1);
+        assert!(sem0.release(py).is_err());
+        assert_eq!(sem0.borrowed(), 0);
+        sem0.cancel_waiter(py, t0);
+        assert_eq!(sem0.waiter_count(), 0);
+
+        // Semaphore(1): over-release must raise even if a waiter is queued, and closed-loop rollback restores borrowed
+        let sem1 = crate::sync::RawAsyncSemaphore::new(1).unwrap();
+        assert!(sem1.try_acquire());
+        assert_eq!(sem1.value(), 0);
+        assert_eq!(sem1.borrowed(), 1);
+
+        let globals = pyo3::types::PyDict::new(py);
+        py.run(
+            c"
+class ClosedLoop:
+    def call_soon_threadsafe(self, *args):
+        raise RuntimeError('closed')
+class LiveLoop:
+    def __init__(self):
+        self.calls = 0
+    def call_soon_threadsafe(self, *args):
+        self.calls += 1
+cl = ClosedLoop()
+ll = LiveLoop()
+",
+            Some(&globals),
+            None,
+        )
+        .unwrap();
+        let cl = globals.get_item("cl").unwrap().unwrap().unbind();
+        let ll = globals.get_item("ll").unwrap().unwrap().unbind();
+
+        let t_closed = sem1.acquire_or_register(cl, py.None()).unwrap();
+        let t_live = sem1
+            .acquire_or_register(ll.clone_ref(py), py.None())
+            .unwrap();
+        assert_eq!(sem1.waiter_count(), 2);
+
+        // First release consumes the single legitimate borrowed permit -> skips closed waiter -> grants live waiter
+        sem1.release(py).unwrap();
+        assert_eq!(sem1.borrowed(), 1);
+        assert_eq!(sem1.value(), 0);
+        assert_eq!(
+            ll.bind(py)
+                .getattr("calls")
+                .unwrap()
+                .extract::<usize>()
+                .unwrap(),
+            1
+        );
+
+        // Cancel live waiter while granted -> restores borrowed to 0
+        sem1.cancel_waiter(py, t_live);
+        assert_eq!(sem1.borrowed(), 0);
+        assert_eq!(sem1.value(), 1);
+        // Any further release raises ValueError
+        assert!(sem1.release(py).is_err());
+        let _ = t_closed;
+    });
+}
+
+#[test]
+fn test_raw_capacity_limiter_integer_shrink_deficit_and_cancel() {
+    Python::attach(|py| {
+        assert!(crate::sync::RawAsyncCapacityLimiter::new(0).is_err());
+        assert!(crate::sync::RawAsyncCapacityLimiter::new(-3).is_err());
+
+        let lim = crate::sync::RawAsyncCapacityLimiter::new(3).unwrap();
+        assert!(lim.try_acquire());
+        assert!(lim.try_acquire());
+        assert!(lim.try_acquire());
+        assert!(!lim.try_acquire());
+        assert_eq!(lim.snapshot(), (3, 0, 3));
+
+        // Shrink below borrowed: signed deficit reported in snapshot
+        lim.set_total_tokens(py, 1).unwrap();
+        assert_eq!(lim.snapshot(), (1, -2, 3));
+        assert!(!lim.try_acquire());
+
+        let tid = lim.acquire_or_register(py.None(), py.None()).unwrap();
+        // Two releases absorb deficit (3->2->1), waiter stays queued
+        lim.release(py).unwrap();
+        assert_eq!(lim.snapshot(), (1, -1, 2));
+        assert_eq!(lim.waiter_count(), 1);
+        lim.release(py).unwrap();
+        assert_eq!(lim.snapshot(), (1, 0, 1));
+        assert_eq!(lim.waiter_count(), 1);
+
+        // Third release wakes queued waiter (borrowed stays 1)
+        lim.release(py).unwrap();
+        assert_eq!(lim.waiter_count(), 0);
+        assert_eq!(lim.snapshot(), (1, 0, 1));
+
+        // Cancel granted ticket restores borrowed to 0
+        lim.cancel_waiter(py, tid);
+        assert_eq!(lim.snapshot(), (1, 1, 0));
+        assert!(lim.release(py).is_err());
+    });
+}
+
+#[test]
+fn test_raw_event_sticky_broadcast_and_cancel_waiter() {
+    Python::attach(|py| {
+        let ev = crate::sync::RawAsyncEvent::new();
+        assert!(!ev.is_set());
+        let t1 = ev.wait_or_register(py.None(), py.None()).unwrap();
+        let t2 = ev.wait_or_register(py.None(), py.None()).unwrap();
+        assert_eq!(ev.waiter_count(), 2);
+
+        ev.cancel_waiter(t1);
+        assert_eq!(ev.waiter_count(), 1);
+
+        ev.set(py);
+        assert!(ev.is_set());
+        assert_eq!(ev.waiter_count(), 0);
+        // Sticky: wait_or_register returns None after set()
+        assert!(ev.wait_or_register(py.None(), py.None()).is_none());
+        // Post-set cancel is a safe no-op
+        ev.cancel_waiter(t2);
+    });
+}
+
+#[test]
+fn test_raw_condition_single_lock_wake_n_cutoff_and_cancel_forward() {
+    Python::attach(|py| {
+        let globals = pyo3::types::PyDict::new(py);
+        py.run(
+            c"
+class CountingLoop:
+    def __init__(self, cond):
+        self.cond = cond
+        self.wakes = 0
+    def call_soon_threadsafe(self, fn, fut):
+        self.wakes += 1
+        # Simulate a fast re-entering waiter registering synchronously during wake dispatch
+        if self.wakes == 1:
+            self.cond.register_waiter(self, None)
+",
+            Some(&globals),
+            None,
+        )
+        .unwrap();
+        let loop_cls = globals.get_item("CountingLoop").unwrap().unwrap();
+        let py_cond = Bound::new(py, crate::sync::RawAsyncCondition::new()).unwrap();
+        let loop_obj = loop_cls.call1((&py_cond,)).unwrap().unbind();
+        let t1 = py_cond
+            .get()
+            .register_waiter(loop_obj.clone_ref(py), py.None());
+        let t2 = py_cond
+            .get()
+            .register_waiter(loop_obj.clone_ref(py), py.None());
+        assert_eq!(py_cond.get().waiter_count(), 2);
+
+        // notify(1) wakes t1; fast re-entering registration during callback creates t3, NOT woken twice
+        py_cond.get().notify(py, 1);
+        assert_eq!(
+            loop_obj
+                .bind(py)
+                .getattr("wakes")
+                .unwrap()
+                .extract::<usize>()
+                .unwrap(),
+            1
+        );
+        // Remaining queued: t2 and newly registered t3
+        assert_eq!(py_cond.get().waiter_count(), 2);
+
+        // Cancelling notified t1 forwards notification to t2
+        py_cond.get().cancel_or_forward(py, t1);
+        assert_eq!(
+            loop_obj
+                .bind(py)
+                .getattr("wakes")
+                .unwrap()
+                .extract::<usize>()
+                .unwrap(),
+            2
+        );
+        assert_eq!(py_cond.get().waiter_count(), 1);
+        py_cond.get().claim_waiter(t2);
+        py_cond.get().notify_all(py);
+        assert_eq!(py_cond.get().waiter_count(), 0);
+    });
+}
+
+#[test]
+fn test_raw_barrier_trip_break_abort_reset_and_post_trip_cancel() {
+    Python::attach(|py| {
+        assert!(crate::sync::RawAsyncBarrier::new(0).is_err());
+        let b = crate::sync::RawAsyncBarrier::new(2).unwrap();
+        assert_eq!(b.parties(), 2);
+        assert!(!b.broken());
+
+        // Round 1: party 1 waits, party 2 trips via arrive_or_register -> generation advances
+        let (gen1, tok1) = b.arrive_or_register(py, py.None(), py.None()).unwrap();
+        let t1 = tok1.unwrap();
+        assert_eq!(b.n_waiting(), 1);
+        let (gen2, tok2) = b.arrive_or_register(py, py.None(), py.None()).unwrap();
+        assert!(tok2.is_none());
+        assert_ne!(gen1, gen2);
+        assert_eq!(b.n_waiting(), 0);
+        // Post-trip cancel with stale generation must NOT break next round
+        b.cancel_waiter(py, gen1, t1);
+        assert!(!b.broken());
+
+        // Round 2: pre-trip cancel breaks barrier
+        let (gen_r2, tok_r2) = b.arrive_or_register(py, py.None(), py.None()).unwrap();
+        b.cancel_waiter(py, gen_r2, tok_r2.unwrap());
+        assert!(b.broken());
+        assert!(b.try_arrive(py).is_err());
+
+        // Reset restores Healthy state
+        b.reset(py);
+        assert!(!b.broken());
+        let (_gen_r3, tok_r3) = b.arrive_or_register(py, py.None(), py.None()).unwrap();
+        assert!(tok_r3.is_some());
+        assert_eq!(b.try_arrive(py).unwrap(), Some(1));
+
+        // Abort marks broken
+        b.abort(py);
+        assert!(b.broken());
+        assert!(b.arrive_or_register(py, py.None(), py.None()).is_err());
+    });
+}
+
+#[test]
+fn test_raw_once_leader_follower_cancel_and_complete() {
+    Python::attach(|py| {
+        let once = crate::sync::RawAsyncOnce::new();
+        assert!(!once.is_done());
+        assert!(once.try_get_completed(py).is_none());
+
+        let (st0, t0, _) = once.enter_or_register(py, py.None(), py.None());
+        assert_eq!(st0, 0);
+        assert!(t0.is_none());
+
+        let (st1, t1, _) = once.enter_or_register(py, py.None(), py.None());
+        assert_eq!(st1, 1);
+        let follower_id = t1.unwrap();
+        once.cancel_waiter(follower_id);
+
+        let val = pyo3::types::PyInt::new(py, 77).into_any().unbind();
+        once.complete(py, Some(val), None);
+        assert!(once.is_done());
+        let (has_exc, out) = once.outcome(py);
+        assert!(!has_exc);
+        assert_eq!(out.unwrap().bind(py).extract::<i64>().unwrap(), 77);
+        let (st2, _, cached) = once.enter_or_register(py, py.None(), py.None());
+        assert_eq!(st2, 2);
+        assert_eq!(cached.unwrap().bind(py).extract::<i64>().unwrap(), 77);
+    });
+}
+
+#[test]
+fn test_cancel_state_lifo_pop_enforcement() {
+    let state = RawTaskCancelState::new();
+    let outer = state.push_scope(f64::INFINITY, 0, false, false);
+    let inner = state.push_scope(f64::INFINITY, 0, false, false);
+    // Out-of-order pop must fail without removing outer from the stack
+    assert!(state.pop_scope_status(outer).is_err());
+    assert!(state.pop_scope(outer).is_err());
+    // Proper LIFO order succeeds
+    assert!(state.pop_scope_status(inner).is_ok());
+    assert!(state.pop_scope_status(outer).is_ok());
 }

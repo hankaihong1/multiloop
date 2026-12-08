@@ -109,14 +109,14 @@ async def test_capacity_limiter_concurrent_mutations():
 
     On free-threaded builds, Rust RawAsyncCapacityLimiter mutex serialises mutations.
     """
-    limiter = CapacityLimiter(100.0)
+    limiter = CapacityLimiter(100)
     errors: list[Exception] = []
-    snapshots: list[tuple[float, float, float]] = []
+    snapshots: list[tuple[int, int, int]] = []
 
     def mutate_and_snapshot(seed: int):
         try:
             for i in range(200):
-                new_total = float(50 + ((i + seed) % 50))
+                new_total = 50 + ((i + seed) % 50)
                 limiter.total_tokens = new_total
                 # snapshot() reads all three values under a single Rust
                 # mutex acquisition — reading the three properties
@@ -124,8 +124,8 @@ async def test_capacity_limiter_concurrent_mutations():
                 # two reads, mixing values computed against different totals
                 # (cross-lock-region snapshot inconsistency, not a data race).
                 total, avail, borrowed = limiter.snapshot()
-                # Invariant: available + borrowed ≈ total
-                if not (abs((avail + borrowed) - total) < 1.0):
+                # Invariant: available + borrowed == total
+                if (avail + borrowed) != total:
                     errors.append(
                         ValueError(
                             f"invariant broken: total={total} avail={avail} borrowed={borrowed}"

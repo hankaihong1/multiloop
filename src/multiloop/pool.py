@@ -115,9 +115,10 @@ class _PoolState(enum.IntEnum):
     """Lifecycle states of an :class:`EventLoopThreadPool`."""
 
     CREATED = 0
-    RUNNING = 1
-    CLOSING = 2
-    CLOSED = 3
+    STARTING = 1
+    RUNNING = 2
+    CLOSING = 3
+    CLOSED = 4
 
 
 class _PoolWorkItem:
@@ -129,6 +130,7 @@ class _PoolWorkItem:
         "_cancel_scope",
         "_cleaned",
         "_ctx",
+        "_done_event",
         "_fut",
         "_kwargs",
         "_pool_ref",
@@ -144,6 +146,7 @@ class _PoolWorkItem:
         caller_loop: asyncio.AbstractEventLoop,
         fut: asyncio.Future[Any],
         cancel_scope: CancelScope | None,
+        done_event: Event | None = None,
     ) -> None:
         self._pool_ref = weakref.ref(pool)
         self._target = target
@@ -152,6 +155,7 @@ class _PoolWorkItem:
         self._caller_loop = caller_loop
         self._fut = fut
         self._cancel_scope = cancel_scope
+        self._done_event = done_event
         self._ctx = contextvars.copy_context()
         self._cleaned = False
 
@@ -168,6 +172,8 @@ class _PoolWorkItem:
         pool = self._pool_ref()
         if pool is not None and pool._native_pool is not None:
             pool._native_pool.complete_task()
+        if self._done_event is not None:
+            self._done_event.set()
 
     async def _invoke_target(self) -> Any:
         target = self._target
@@ -191,6 +197,8 @@ class _PoolWorkItem:
             self._target = None
             if target is not None and asyncio.iscoroutine(target):
                 target.close()
+            if self._done_event is not None:
+                self._done_event.set()
             return
 
         metrics = pool._metrics_collector
@@ -225,6 +233,8 @@ class _PoolWorkItem:
             metrics.dec_active(worker_id)
             if native_pool is not None:
                 native_pool.complete_task()
+            if self._done_event is not None:
+                self._done_event.set()
 
 
 class EventLoopThreadPool:
@@ -254,6 +264,7 @@ class EventLoopThreadPool:
         "_ready_count",
         "_ready_event",
         "_rr_counter",
+        "_start_error",
         "_state",
         "_threads",
         "num_threads",
@@ -287,6 +298,7 @@ class EventLoopThreadPool:
         self._notify_events_snapshot: tuple[asyncio.Event, ...] = ()
         self._lifecycle_lock = threading.Lock()
         self._state = _PoolState.CREATED
+        self._start_error: BaseException | None = None
         self._rr_counter = itertools.count()
         self._ready_event = Event()
         self._ready_count = 0
@@ -310,6 +322,9 @@ class EventLoopThreadPool:
     @property
     def _running(self) -> bool:
         return self._state == _PoolState.RUNNING
+
+    def _read_state(self) -> _PoolState:
+        return self._state
 
     @property
     def _started(self) -> bool:
@@ -385,7 +400,10 @@ class EventLoopThreadPool:
                     if isinstance(exc, ThreadPoolClosedError) or self._native_pool.is_closed():
                         return
 
-                if self._state != _PoolState.RUNNING or self._native_pool.is_closed():
+                if (
+                    self._state not in (_PoolState.STARTING, _PoolState.RUNNING)
+                    or self._native_pool.is_closed()
+                ):
                     if self._native_pool.is_closed():
                         continue
                     return
@@ -403,20 +421,38 @@ class EventLoopThreadPool:
                 return
             _loop.default_exception_handler(context)
 
-        loop.set_exception_handler(_exception_handler)
-        asyncio.set_event_loop(loop)
-        notify_event = asyncio.Event()
+        try:
+            loop.set_exception_handler(_exception_handler)
+            asyncio.set_event_loop(loop)
+            notify_event = asyncio.Event()
+        except BaseException as exc:
+            with self._lifecycle_lock:
+                if self._start_error is None:
+                    self._start_error = exc
+            self._ready_event.set()
+            with suppress(RuntimeError):
+                loop.close()
+            return
+
         active_items: set[_PoolWorkItem] = set()
+        signal_ready = False
         with self._lifecycle_lock:
             if index < len(self._notify_events):
                 self._notify_events[index] = notify_event
             self._ready_count += 1
-            if self._ready_count >= self.num_threads:
+            if (
+                self._ready_count >= self.num_threads
+                and self._state == _PoolState.STARTING
+                and self._start_error is None
+            ):
                 self._loops_snapshot = tuple(self._loops)
                 self._notify_events_snapshot = tuple(
                     ev for ev in self._notify_events if ev is not None
                 )
-                self._ready_event.set()
+                self._state = _PoolState.RUNNING
+                signal_ready = True
+        if signal_ready:
+            self._ready_event.set()
 
         dispatcher_task = loop.create_task(
             self._worker_dispatcher(index, notify_event, active_items)
@@ -460,6 +496,8 @@ class EventLoopThreadPool:
 
         with self._lifecycle_lock:
             if self._state == _PoolState.RUNNING:
+                return
+            if self._state == _PoolState.STARTING:
                 ready_event = self._ready_event
             elif self._state in (_PoolState.CLOSING, _PoolState.CLOSED):
                 raise ThreadPoolClosedError("pool cannot be restarted after close()")
@@ -475,56 +513,85 @@ class EventLoopThreadPool:
                     self._closed_event.set()
                     raise ThreadPoolClosedError("pool cannot be restarted after close()")
 
-                new_loops: list[asyncio.AbstractEventLoop] = []
-                new_threads: list[threading.Thread] = []
-                try:
-                    for i in range(self.num_threads):
-                        loop = self._loop_factory()
-                        new_loops.append(loop)
-                        t = threading.Thread(
-                            target=self._worker,
-                            args=(i, loop),
-                            name=f"EventLoopThread-{i}",
-                            daemon=True,
+                self._state = _PoolState.STARTING
+                self._start_error = None
+                self._ready_count = 0
+                self._notify_events = [None] * self.num_threads
+                ready_event = self._ready_event
+                started_by_self = True
+
+        if started_by_self:
+            new_loops: list[asyncio.AbstractEventLoop] = []
+            new_threads: list[threading.Thread] = []
+            try:
+                for i in range(self.num_threads):
+                    loop = self._loop_factory()
+                    new_loops.append(loop)
+                    t = threading.Thread(
+                        target=self._worker,
+                        args=(i, loop),
+                        name=f"EventLoopThread-{i}",
+                        daemon=True,
+                    )
+                    new_threads.append(t)
+            except BaseException as exc:
+                failed_start_exc = exc
+                unstarted_loops = new_loops
+                with self._lifecycle_lock:
+                    if self._start_error is None:
+                        self._start_error = exc
+                    if self._native_pool is not None:
+                        self._native_pool.close()
+                    cur_state = self._read_state()
+                    if cur_state not in (_PoolState.CLOSING, _PoolState.CLOSED):
+                        self._state = _PoolState.CLOSING
+
+            if failed_start_exc is None:
+                with self._lifecycle_lock:
+                    cur_state = self._read_state()
+                    if cur_state != _PoolState.STARTING:
+                        failed_start_exc = ThreadPoolClosedError(
+                            "EventLoopThreadPool closed during start"
                         )
-                        new_threads.append(t)
-                except BaseException:
-                    for loop in new_loops:
+                        unstarted_loops = new_loops
+                        if self._start_error is None:
+                            self._start_error = failed_start_exc
+                        if self._native_pool is not None:
+                            self._native_pool.close()
+                        if cur_state != _PoolState.CLOSED:
+                            self._state = _PoolState.CLOSING
+                    else:
+                        self._loops = new_loops
+                        self._threads = new_threads
+                        try:
+                            for loop, t in zip(new_loops, new_threads, strict=True):
+                                t.start()
+                                started_loops.append(loop)
+                                started_threads.append(t)
+                        except BaseException as exc:
+                            failed_start_exc = exc
+                            self._start_error = exc
+                            unstarted_loops = new_loops[len(started_loops) :]
+                            if self._native_pool is not None:
+                                self._native_pool.close()
+                            self._state = _PoolState.CLOSING
+
+        if failed_start_exc is not None:
+            try:
+                async with CancelScope(shield=True):
+                    self._stop_loops(tuple(started_loops), cancel_tasks=True)
+                    if started_threads:
+                        while True:
+                            try:
+                                await asyncio.to_thread(_join_threads_sync, started_threads, 2.0)
+                                break
+                            except asyncio.CancelledError:
+                                continue
+                    for loop in unstarted_loops:
                         try:
                             loop.close()
                         except Exception:
                             pass
-                    raise
-
-                self._state = _PoolState.RUNNING
-                self._ready_count = 0
-                self._notify_events = [None] * self.num_threads
-                self._loops = new_loops
-                self._threads = new_threads
-                ready_event = self._ready_event
-                started_by_self = True
-
-                try:
-                    for loop, t in zip(new_loops, new_threads, strict=True):
-                        t.start()
-                        started_loops.append(loop)
-                        started_threads.append(t)
-                except BaseException as exc:
-                    failed_start_exc = exc
-                    unstarted_loops = new_loops[len(started_loops) :]
-                    native_pool.close()
-                    self._state = _PoolState.CLOSING
-
-        if failed_start_exc is not None:
-            try:
-                self._stop_loops(tuple(started_loops), cancel_tasks=True)
-                if started_threads:
-                    await asyncio.to_thread(_join_threads_sync, started_threads, 2.0)
-                for loop in unstarted_loops:
-                    try:
-                        loop.close()
-                    except Exception:
-                        pass
             finally:
                 with self._lifecycle_lock:
                     self._loops.clear()
@@ -537,7 +604,41 @@ class EventLoopThreadPool:
                 self._closed_event.set()
             raise failed_start_exc
 
-        await ready_event.wait()
+        try:
+            await ready_event.wait()
+        except BaseException:
+            if started_by_self:
+                with self._lifecycle_lock:
+                    if self._start_error is None and self._state == _PoolState.STARTING:
+                        self._start_error = ThreadPoolClosedError(
+                            "EventLoopThreadPool start was cancelled"
+                        )
+                async with CancelScope(shield=True):
+                    while True:
+                        try:
+                            await self._shutdown(drain=False, timeout=None)
+                            break
+                        except asyncio.CancelledError:
+                            continue
+            raise
+
+        with self._lifecycle_lock:
+            state = self._read_state()
+            start_err = self._start_error
+        if state != _PoolState.RUNNING or start_err is not None:
+            if started_by_self and state != _PoolState.CLOSED:
+                async with CancelScope(shield=True):
+                    while True:
+                        try:
+                            await self._shutdown(drain=False, timeout=None)
+                            break
+                        except asyncio.CancelledError:
+                            continue
+            raise (
+                start_err
+                if start_err is not None
+                else ThreadPoolClosedError("EventLoopThreadPool failed to start")
+            )
 
         if started_by_self:
             _logger.info(
@@ -644,6 +745,7 @@ class EventLoopThreadPool:
         """Execute coordinated lifecycle teardown for ``close()`` and ``abort()``."""
         with self._lifecycle_lock:
             if self._state == _PoolState.CLOSED:
+                self._ready_event.set()
                 self._closed_event.set()
                 return
             if self._state == _PoolState.CLOSING:
@@ -655,10 +757,15 @@ class EventLoopThreadPool:
                 if self._native_pool is not None:
                     self._native_pool.close()
                 self._state = _PoolState.CLOSED
+                self._ready_event.set()
                 self._closed_event.set()
                 return
             else:
                 wait_only = False
+                if self._state == _PoolState.STARTING and self._start_error is None:
+                    self._start_error = ThreadPoolClosedError(
+                        "EventLoopThreadPool closed during start"
+                    )
                 if self._native_pool is not None:
                     self._native_pool.close()
                 self._state = _PoolState.CLOSING
@@ -744,6 +851,7 @@ class EventLoopThreadPool:
                     self._notify_events_snapshot = ()
                     self._state = _PoolState.CLOSED
 
+                self._ready_event.set()
                 closed_event.set()
                 if drain:
                     _logger.info(
@@ -756,6 +864,17 @@ class EventLoopThreadPool:
                         extra={"event": "pool_abort", "thread_count": len(threads)},
                     )
 
+    def _reject_worker_self_call(self, method: str) -> None:
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        with self._lifecycle_lock:
+            if running_loop in self._loops or running_loop in self._loops_snapshot:
+                raise RuntimeError(
+                    f"Cannot call EventLoopThreadPool.{method}() from inside a pool worker thread"
+                )
+
     async def close(self, timeout: float | None = None) -> None:
         """Gracefully shut down the thread pool and release all resources.
 
@@ -767,7 +886,9 @@ class EventLoopThreadPool:
         :param timeout: Maximum seconds to wait for active and queued tasks to drain
                         (defaults to 5.0 seconds if None).
         :raises ValueError: If *timeout* is NaN or negative infinity.
+        :raises RuntimeError: If called from inside one of this pool's worker threads.
         """
+        self._reject_worker_self_call("close")
         if timeout is not None:
             timeout = float(timeout)
             if math.isnan(timeout) or timeout == float("-inf"):
@@ -779,7 +900,10 @@ class EventLoopThreadPool:
 
         Immediately stops every worker loop and completes unexecuted futures with
         :class:`ThreadPoolClosedError`.
+
+        :raises RuntimeError: If called from inside one of this pool's worker threads.
         """
+        self._reject_worker_self_call("abort")
         await self._shutdown(drain=False, timeout=None)
 
     async def wait_closed(self) -> None:
@@ -830,24 +954,16 @@ class EventLoopThreadPool:
 
         raise TypeError("pin_to argument must be an AbstractEventLoop, int index, or None")
 
-    def submit(
+    def _submit_with_done_event(
         self,
         target: Callable[..., Any] | Any,
         *args: Any,
         pin_to: asyncio.AbstractEventLoop | int | None = None,
         cancel_scope: CancelScope | None = None,
+        done_event: Event | None = None,
         **kwargs: Any,
     ) -> asyncio.Future[Any]:
-        """Submit a task to the thread pool for execution across worker event loops.
-
-        :param target: A coroutine function, coroutine object, or callable task.
-        :param args: Positional arguments to pass to `target`.
-        :param pin_to: Optional target loop instance or worker index for task affinity pinning.
-        :param cancel_scope: Optional :class:`CancelScope` tracking task cancellation.
-        :param kwargs: Keyword arguments to pass to `target`.
-        :returns: An :class:`asyncio.Future` tracking the task's execution.
-        :raises ThreadPoolClosedError: If submitted to an unstarted or closed pool.
-        """
+        claimed_scope = False
         try:
             if asyncio.isfuture(target):
                 raise TypeError(
@@ -858,6 +974,9 @@ class EventLoopThreadPool:
                 raise TypeError(
                     "Cannot pass positional or keyword arguments when target is already a coroutine object"
                 )
+            if cancel_scope is not None:
+                cancel_scope._claim_for_pool_submit()
+                claimed_scope = True
 
             pinned_info = self._resolve_target_worker(pin_to)
 
@@ -871,12 +990,16 @@ class EventLoopThreadPool:
                     "submit() must be called from a thread with a running asyncio event loop"
                 )
         except BaseException:
+            if claimed_scope and cancel_scope is not None:
+                cancel_scope._release_pool_submit_claim()
             if asyncio.iscoroutine(target):
                 target.close()
             raise
 
         fut: asyncio.Future[Any] = caller_loop.create_future()
-        work_item = _PoolWorkItem(self, target, args, kwargs, caller_loop, fut, cancel_scope)
+        work_item = _PoolWorkItem(
+            self, target, args, kwargs, caller_loop, fut, cancel_scope, done_event=done_event
+        )
 
         if pinned_info is not None:
             target_idx, _target_loop = pinned_info
@@ -884,6 +1007,8 @@ class EventLoopThreadPool:
                 try:
                     self._native_pool.push_local(target_idx, work_item)
                 except Exception as exc:
+                    if claimed_scope and cancel_scope is not None:
+                        cancel_scope._release_pool_submit_claim()
                     if asyncio.iscoroutine(target):
                         target.close()
                     if isinstance(exc, ThreadPoolClosedError):
@@ -895,6 +1020,8 @@ class EventLoopThreadPool:
                 try:
                     self._native_pool.push_global(work_item)
                 except Exception as exc:
+                    if claimed_scope and cancel_scope is not None:
+                        cancel_scope._release_pool_submit_claim()
                     if asyncio.iscoroutine(target):
                         target.close()
                     if isinstance(exc, ThreadPoolClosedError):
@@ -903,6 +1030,34 @@ class EventLoopThreadPool:
             self._notify_next_worker()
 
         return fut
+
+    def submit(
+        self,
+        target: Callable[..., Any] | Any,
+        *args: Any,
+        pin_to: asyncio.AbstractEventLoop | int | None = None,
+        cancel_scope: CancelScope | None = None,
+        **kwargs: Any,
+    ) -> asyncio.Future[Any]:
+        """Submit a task to the thread pool for execution across worker event loops.
+
+        :param target: A coroutine function, coroutine object, or callable task.
+        :param args: Positional arguments to pass to `target`.
+        :param pin_to: Optional target loop instance or worker index for task affinity pinning.
+        :param cancel_scope: Optional unused :class:`CancelScope` tracking task cancellation.
+        :param kwargs: Keyword arguments to pass to `target`.
+        :returns: An :class:`asyncio.Future` tracking the task's execution.
+        :raises ThreadPoolClosedError: If submitted to an unstarted or closed pool.
+        :raises RuntimeError: If ``cancel_scope`` has already been entered or bound to another submission.
+        """
+        return self._submit_with_done_event(
+            target,
+            *args,
+            pin_to=pin_to,
+            cancel_scope=cancel_scope,
+            done_event=None,
+            **kwargs,
+        )
 
     def submit_many(
         self,
@@ -932,6 +1087,7 @@ class EventLoopThreadPool:
                 "Cannot pass a single CancelScope to submit_many() with multiple targets"
             )
 
+        claimed_scope = False
         try:
             for target in target_list:
                 if asyncio.isfuture(target):
@@ -939,6 +1095,9 @@ class EventLoopThreadPool:
                         "submit() target cannot be an asyncio.Future (futures are thread-bound). "
                         "Pass a coroutine function, callable, or coroutine instead."
                     )
+            if cancel_scope is not None:
+                cancel_scope._claim_for_pool_submit()
+                claimed_scope = True
             self._resolve_target_worker(None)
             try:
                 caller_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
@@ -950,6 +1109,8 @@ class EventLoopThreadPool:
                     "submit_many() must be called from a thread with a running asyncio event loop"
                 )
         except BaseException:
+            if claimed_scope and cancel_scope is not None:
+                cancel_scope._release_pool_submit_claim()
             for t in target_list:
                 if asyncio.iscoroutine(t):
                     t.close()
@@ -966,6 +1127,8 @@ class EventLoopThreadPool:
             try:
                 self._native_pool.push_global_batch(items)
             except Exception as exc:
+                if claimed_scope and cancel_scope is not None:
+                    cancel_scope._release_pool_submit_claim()
                 for t in target_list:
                     if asyncio.iscoroutine(t):
                         t.close()

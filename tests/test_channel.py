@@ -909,7 +909,7 @@ async def test_channel_split_send_receive_views() -> None:
     # Send through tx
     await tx.send("item1")
     assert tx.try_send("item2") is True
-    tx.send_sync("item3")
+    await asyncio.to_thread(tx.send_sync, "item3")
 
     assert tx.full()
     assert rx.qsize() == 3
@@ -919,7 +919,12 @@ async def test_channel_split_send_receive_views() -> None:
     assert await rx.recv() == "item2"
     assert await rx.recv() == "item3"
 
-    # Test context manager on tx and rx
+    # ReceiveChannel is read-only (no close / async context manager closing the channel)
+    assert not hasattr(rx, "close")
+    assert not hasattr(rx, "__aenter__")
+    assert not hasattr(rx, "__aexit__")
+
+    # Test context manager on tx only
     async with tx:
         await tx.send("item4")
 
@@ -1610,3 +1615,62 @@ async def test_channel_occupied_boundary_multithread_cancel_and_try_send_race() 
     assert max_observed_qsize <= maxsize
     assert ch.qsize() == 0
     assert sorted(received) == list(range(total_target))
+
+
+def test_channel_negative_or_bool_maxsize_raises() -> None:
+    """Channel(maxsize) rejects negative ints and non-integers/bools."""
+    with pytest.raises(ValueError):
+        Channel(-1)
+    with pytest.raises(TypeError):
+        Channel(True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        Channel(1.5)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_channel_send_sync_recv_sync_inside_running_loop_raises() -> None:
+    """Calling send_sync or recv_sync on a running event loop thread raises RuntimeError."""
+    ch = Channel(maxsize=2)
+    with pytest.raises(RuntimeError, match="running event loop"):
+        ch.send_sync("x")
+    with pytest.raises(RuntimeError, match="running event loop"):
+        ch.recv_sync()
+
+
+@pytest.mark.asyncio
+async def test_channel_send_recv_timeout_validated_before_fast_path() -> None:
+    """NaN and -inf timeouts raise ValueError even when try_send/try_recv fast paths would succeed."""
+    ch = Channel(maxsize=2)
+    for bad in (float("nan"), float("-inf")):
+        with pytest.raises(ValueError):
+            await ch.send("item", timeout=bad)
+    assert ch.qsize() == 0
+
+    ch.try_send("ready")
+    for bad in (float("nan"), float("-inf")):
+        with pytest.raises(ValueError):
+            await ch.recv(timeout=bad)
+    assert ch.try_recv() == "ready"
+
+
+@pytest.mark.asyncio
+async def test_select_channel_rejects_timeout_with_default_and_duplicates() -> None:
+    """select_channel rejects mixing timeout with default and duplicate channel arguments."""
+    ch1 = Channel()
+    ch2 = Channel()
+    _, rx1 = ch1.split()
+
+    with pytest.raises(ValueError, match="timeout and default"):
+        await select_channel(ch1, ch2, timeout=0.1, default=None)
+    with pytest.raises(ValueError, match="Duplicate channels"):
+        await select_channel(ch1, ch1)
+    with pytest.raises(ValueError, match="Duplicate channels"):
+        await select_channel(ch1, rx1)
+
+
+def test_raw_async_channel_negative_maxsize_raises_value_error() -> None:
+    """Native RawAsyncChannel(-1) rejects negative maxsize directly in Rust."""
+    from multiloop._multiloop_core import RawAsyncChannel
+
+    with pytest.raises(ValueError, match="maxsize must be >= 0"):
+        RawAsyncChannel(-1)

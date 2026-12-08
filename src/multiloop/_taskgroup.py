@@ -106,33 +106,61 @@ class TaskStatus:
     without calling :meth:`started` causes :meth:`TaskGroup.start` to raise :class:`RuntimeError`.
     """
 
-    __slots__ = ("_called", "_started")
+    __slots__ = ("_called", "_lock", "_started")
 
     def __init__(self) -> None:
         self._started: Event = Event()
         self._called = False
+        self._lock = threading.Lock()
 
     def started(self) -> None:
-        """Mark the task as started, unblocking :meth:`TaskGroup.start`."""
-        self._called = True
+        """Mark the task as started, unblocking :meth:`TaskGroup.start`.
+
+        :raises RuntimeError: If called more than once on the same ``TaskStatus``.
+        """
+        with self._lock:
+            if self._called:
+                raise RuntimeError("TaskStatus.started() may only be called once")
+            self._called = True
         self._started.set()
 
 
 class TaskHandle:
     """A handle to a child task spawned inside a :class:`TaskGroup`.
 
+    Physically bound to the host event loop of its creating :class:`TaskGroup` (**T3**).
     Awaiting the handle returns the task's result or raises its exception.
     """
 
-    __slots__ = ("_start_event", "_task")
+    __slots__ = ("_loop", "_start_event", "_task")
 
-    def __init__(self, task: asyncio.Future[Any]) -> None:
+    def __init__(
+        self,
+        task: asyncio.Future[Any],
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
         self._task: asyncio.Future[Any] = task
+        self._loop: asyncio.AbstractEventLoop = loop if loop is not None else task.get_loop()
         self._start_event: Event | None = None
+
+    def _check_host_loop(self) -> asyncio.AbstractEventLoop:
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            raise RuntimeError(
+                "TaskHandle must be accessed from the running host event loop that owns its TaskGroup"
+            ) from None
+        if running is not self._loop:
+            raise RuntimeError(
+                "TaskHandle is physically bound to its host TaskGroup event loop (T3) "
+                "and cannot be accessed or awaited from a foreign loop or thread"
+            )
+        return running
 
     @property
     def status(self) -> TaskState:
         """Current lifecycle status of the wrapped task."""
+        self._check_host_loop()
         if self._task.done():
             return TaskState.FINISHED
         if self._start_event is not None and self._start_event.is_set():
@@ -143,9 +171,10 @@ class TaskHandle:
     def result(self) -> Any:
         """Return the task result once finished.
 
-        :raises RuntimeError: If the task has not finished yet.
+        :raises RuntimeError: If the task has not finished yet or called from a foreign loop.
         :raises asyncio.CancelledError: If the task was cancelled.
         """
+        self._check_host_loop()
         if not self._task.done():
             raise RuntimeError("Task is not finished")
         if self._task.cancelled():
@@ -156,9 +185,10 @@ class TaskHandle:
     def exception(self) -> BaseException | None:
         """Return the exception if the task failed, or None.
 
-        :raises RuntimeError: If the task has not finished yet.
+        :raises RuntimeError: If the task has not finished yet or called from a foreign loop.
         :raises asyncio.CancelledError: If the task was cancelled.
         """
+        self._check_host_loop()
         if not self._task.done():
             raise RuntimeError("Task is not finished")
         if self._task.cancelled():
@@ -166,24 +196,15 @@ class TaskHandle:
         return self._task.exception()
 
     async def _await_impl(self) -> Any:
+        loop = self._check_host_loop()
         _check_not_cancelled()
         if self._task.done():
             return self._task.result()
-        loop = asyncio.get_running_loop()
         wait_fut: asyncio.Future[None] = loop.create_future()
 
-        def _set_wait_done() -> None:
+        def _on_done(_f: asyncio.Future[Any]) -> None:
             if not wait_fut.done():
                 wait_fut.set_result(None)
-
-        def _on_done(_f: asyncio.Future[Any]) -> None:
-            if self._task.get_loop() is loop:
-                _set_wait_done()
-            else:
-                try:
-                    loop.call_soon_threadsafe(_set_wait_done)
-                except RuntimeError:
-                    pass
 
         self._task.add_done_callback(_on_done)
         try:
@@ -226,10 +247,13 @@ class TaskGroup:
         "_children",
         "_children_lock",
         "_consumed",
+        "_context_ref",
+        "_enter_cancelling",
         "_limiter",
         "_loop",
         "_name",
         "_pool",
+        "_pool_done_events",
         "_starting_futures",
         "_state",
         "_wake_fut",
@@ -255,8 +279,13 @@ class TaskGroup:
         :raises ValueError: If ``max_concurrency`` is non-positive, or if both
                             ``max_concurrency`` and ``limiter`` are specified.
         """
-        if max_concurrency is not None and max_concurrency <= 0:
-            raise ValueError("max_concurrency must be >= 1")
+        if max_concurrency is not None:
+            if isinstance(max_concurrency, bool):
+                raise TypeError("max_concurrency must be an integer >= 1")
+            if not isinstance(max_concurrency, int):  # pyright: ignore[reportUnnecessaryIsInstance]
+                raise TypeError("max_concurrency must be an integer >= 1")
+            if max_concurrency <= 0:
+                raise ValueError("max_concurrency must be >= 1")
         if max_concurrency is not None and limiter is not None:
             raise ValueError("Cannot pass both max_concurrency and limiter")
         self._name: str | None = name
@@ -272,20 +301,25 @@ class TaskGroup:
         self._child_cancel_scopes: set[CancelScope] = set()
         self._cancelled_by_group: set[asyncio.Future[Any]] = set()
         self._starting_futures: set[asyncio.Future[Any]] = set()
+        self._pool_done_events: list[Event] = []
         self._children_lock = threading.Lock()
         self._cancel_scope: CancelScope = CancelScope()
         self._state: _TGState = _TGState.IDLE
         self._cancel_reason: _CancelReason = _CancelReason.NONE
         self._consumed: set[asyncio.Future[Any]] = set()
         self._wake_fut: asyncio.Future[None] | None = None
+        self._context_ref: Any = None
+        self._enter_cancelling: int = 0
 
     def _discard_child_scope(self, scope: CancelScope) -> None:
         with self._children_lock:
             self._child_cancel_scopes.discard(scope)
 
-    def _wake_waiter_locked(self) -> None:
-        wake_fut = self._wake_fut
-        loop = self._loop
+    @staticmethod
+    def _wake_waiter(
+        wake_fut: asyncio.Future[None] | None,
+        loop: asyncio.AbstractEventLoop | None,
+    ) -> None:
         if wake_fut is None or loop is None:
             return
         try:
@@ -316,13 +350,16 @@ class TaskGroup:
 
     def _on_child_done(self, child_fut: asyncio.Future[Any]) -> None:
         with self._children_lock:
-            self._wake_waiter_locked()
-            if (
+            wake_fut = self._wake_fut
+            wake_loop = self._loop
+            skip = (
                 self._state in (_TGState.DRAINING, _TGState.EXITED_CLEAN, _TGState.FAILED)
                 or child_fut in self._consumed
                 or child_fut in self._starting_futures
-            ):
-                return
+            )
+        self._wake_waiter(wake_fut, wake_loop)
+        if skip:
+            return
 
         if child_fut.cancelled():
             return
@@ -356,21 +393,15 @@ class TaskGroup:
 
     async def __aenter__(self) -> Self:
         loop = asyncio.get_running_loop()
+        host_task = asyncio.current_task()
         with self._children_lock:
-            if self._state == _TGState.FAILED:
-                raise RuntimeError("TaskGroup is not reusable after failure")
-            if self._state not in (_TGState.IDLE, _TGState.EXITED_CLEAN):
+            if self._state in (_TGState.EXITED_CLEAN, _TGState.FAILED):
+                raise RuntimeError("TaskGroup is not reusable after exit")
+            if self._state != _TGState.IDLE:
                 raise RuntimeError("TaskGroup is already active")
-            if self._state == _TGState.EXITED_CLEAN:
-                self._cancel_reason = _CancelReason.NONE
-                self._children.clear()
-                self._consumed.clear()
-                self._cancelled_by_group.clear()
-                self._starting_futures.clear()
-                self._child_cancel_scopes.clear()
-                self._cancel_scope = CancelScope()
             self._state = _TGState.ACTIVE
             self._loop = loop
+            self._enter_cancelling = host_task.cancelling() if host_task is not None else 0
         await self._cancel_scope.__aenter__()
         return self
 
@@ -391,13 +422,14 @@ class TaskGroup:
                     self._state = _TGState.EXITED_CLEAN
                 self._wake_fut = None
             self._loop = None
+            self._context_ref = None
 
     def _has_outer_cancellation(self, host_task: asyncio.Task[Any] | None) -> bool:
         state = self._cancel_scope._state
         entry_id = self._cancel_scope._entry_id
         if state is not None and entry_id is not None and state.has_outer_cancellation(entry_id):
             return True
-        return host_task is not None and host_task.cancelling() > 0
+        return host_task is not None and host_task.cancelling() > self._enter_cancelling
 
     async def _aexit_impl(
         self,
@@ -473,16 +505,6 @@ class TaskGroup:
                 self._cancel_scope._mode = MOVE_ON
             return await self._cancel_scope.__aexit__(exc_type, exc_val, exc_tb)
 
-        # Soft exit: all children raised CancelledError while body finished normally
-        if effective_exc_val is None and all(
-            isinstance(e, asyncio.CancelledError) for e in child_exceptions
-        ):
-            self._cancel_scope._mode = MOVE_ON
-            await self._cancel_scope.__aexit__(None, None, None)
-            if len(child_exceptions) == 1:
-                raise child_exceptions[0]
-            raise BaseExceptionGroup("taskgroup soft exit", child_exceptions)
-
         # At least one child task raised a non-cancellation exception
         with self._children_lock:
             self._state = _TGState.FAILED
@@ -532,24 +554,12 @@ class TaskGroup:
             with self._children_lock:
                 if task in self._consumed:
                     return
-                if task in self._cancelled_by_group:
-                    cancelled_by_scope.add(task)
             if task.cancelled():
-                exc: BaseException = asyncio.CancelledError()
-            else:
-                task_exc = task.exception()
-                if task_exc is None:
-                    return
-                exc = task_exc
-
-            is_externally_cancelled = (
-                task.cancelling() > 0 if isinstance(task, asyncio.Task) else task.cancelled()
-            )
-            if isinstance(exc, asyncio.CancelledError) and (
-                task in cancelled_by_scope or is_externally_cancelled
-            ):
                 return
-            exceptions.append(exc)
+            task_exc = task.exception()
+            if task_exc is None or isinstance(task_exc, asyncio.CancelledError):
+                return
+            exceptions.append(task_exc)
             if not scope_cancelled:
                 cancel_siblings()
 
@@ -632,12 +642,27 @@ class TaskGroup:
         finally:
             with self._children_lock:
                 self._wake_fut = None
+            await self._drain_pool_done_events()
 
         if host_cancelled is not None and not any(
             not isinstance(e, asyncio.CancelledError) for e in exceptions
         ):
             raise host_cancelled
         return exceptions
+
+    async def _drain_pool_done_events(self) -> None:
+        """Wait until all pool worker coroutines have physically executed their finally blocks."""
+        with self._children_lock:
+            events = list(self._pool_done_events)
+        if not events:
+            return
+        async with CancelScope(shield=True):
+            for ev in events:
+                while not ev.is_set():
+                    try:
+                        await ev.wait()
+                    except asyncio.CancelledError:
+                        continue
 
     async def _drain_cancelled_children(self, tasks: list[asyncio.Future[Any]]) -> None:
         """Wait for cancelled children to complete before propagating cancellation outwards."""
@@ -647,6 +672,7 @@ class TaskGroup:
             for t in tasks:
                 if t.done():
                     _retrieve_task_exception(t)
+            await self._drain_pool_done_events()
             return
 
         try:
@@ -676,6 +702,7 @@ class TaskGroup:
             for t in tasks:
                 if t.done():
                     _retrieve_task_exception(t)
+            await self._drain_pool_done_events()
 
     # -- public API ------------------------------------------------------------
 
@@ -704,36 +731,49 @@ class TaskGroup:
                 "from a foreign event loop or thread. Use EventLoopThreadPool for cross-loop tasks."
             )
 
+        err_msg: str | None = None
+        pre_cancel = False
+        child_scope = CancelScope()
         with self._children_lock:
-            if self._state not in (_TGState.IDLE, _TGState.ACTIVE, _TGState.DRAINING):
-                if asyncio.iscoroutine(coro_fn):
-                    coro_fn.close()
-                raise RuntimeError(
-                    "TaskGroup is not active: cannot start_soon() after the group exited"
+            if self._state == _TGState.IDLE:
+                err_msg = (
+                    "TaskGroup is not active: enter 'async with tg:' before calling start_soon()"
                 )
-            child_scope = CancelScope()
-            pre_cancel = (
-                self._cancel_reason != _CancelReason.NONE or self._cancel_scope.cancel_called
-            )
-            if pre_cancel:
-                child_scope.cancel()
-            self._child_cancel_scopes.add(child_scope)
+            elif self._state not in (_TGState.ACTIVE, _TGState.DRAINING):
+                err_msg = "TaskGroup is not active: cannot start_soon() after the group exited"
+            else:
+                pre_cancel = (
+                    self._cancel_reason != _CancelReason.NONE or self._cancel_scope.cancel_called
+                )
+                self._child_cancel_scopes.add(child_scope)
+        if err_msg is not None:
+            if asyncio.iscoroutine(coro_fn):
+                coro_fn.close()
+            raise RuntimeError(err_msg)
+        if pre_cancel:
+            child_scope.cancel()
 
         limiter = self._limiter
         if self._pool is not None:
+            done_event = Event()
             try:
                 if limiter is not None:
-                    fut = self._pool.submit(
+                    fut = self._pool._submit_with_done_event(
                         _wrap_with_limiter,
                         limiter,
                         coro_fn,
                         args,
                         cancel_scope=child_scope,
+                        done_event=done_event,
                     )
                 elif asyncio.iscoroutine(coro_fn):
-                    fut = self._pool.submit(coro_fn, cancel_scope=child_scope)
+                    fut = self._pool._submit_with_done_event(
+                        coro_fn, cancel_scope=child_scope, done_event=done_event
+                    )
                 else:
-                    fut = self._pool.submit(coro_fn, *args, cancel_scope=child_scope)
+                    fut = self._pool._submit_with_done_event(
+                        coro_fn, *args, cancel_scope=child_scope, done_event=done_event
+                    )
             except BaseException:
                 self._discard_child_scope(child_scope)
                 if asyncio.iscoroutine(coro_fn):
@@ -746,42 +786,57 @@ class TaskGroup:
                 self._discard_child_scope(child_scope)
 
             fut.add_done_callback(_on_pool_child_done)
-            handle = TaskHandle(fut)
+            handle = TaskHandle(fut, current_loop)
+            rejected = False
+            cancel_now = False
             with self._children_lock:
-                if self._state not in (_TGState.IDLE, _TGState.ACTIVE, _TGState.DRAINING):
-                    child_scope.cancel()
-                    raise RuntimeError(
-                        "TaskGroup is not active: cannot start_soon() after the group exited"
+                if self._state not in (_TGState.ACTIVE, _TGState.DRAINING):
+                    rejected = True
+                else:
+                    self._pool_done_events.append(done_event)
+                    cancel_now = (
+                        pre_cancel
+                        or self._cancel_reason != _CancelReason.NONE
+                        or self._cancel_scope.cancel_called
                     )
-                if (
-                    pre_cancel
-                    or self._cancel_reason != _CancelReason.NONE
-                    or self._cancel_scope.cancel_called
-                ):
-                    self._cancelled_by_group.add(fut)
-                    child_scope.cancel()
-                self._children.add(handle)
+                    if cancel_now:
+                        self._cancelled_by_group.add(fut)
+                    self._children.add(handle)
+            if rejected:
+                child_scope.cancel()
+                raise RuntimeError(
+                    "TaskGroup is not active: cannot start_soon() after the group exited"
+                )
+            if cancel_now:
+                child_scope.cancel()
             fut.add_done_callback(self._on_child_done)
             return handle
 
         task = current_loop.create_task(_run_local_child(child_scope, limiter, coro_fn, args))
         task.add_done_callback(lambda _t: self._discard_child_scope(child_scope))
-        handle = TaskHandle(task)
+        handle = TaskHandle(task, current_loop)
+        rejected = False
+        cancel_now = False
         with self._children_lock:
-            if self._state not in (_TGState.IDLE, _TGState.ACTIVE, _TGState.DRAINING):
-                child_scope.cancel()
+            if self._state not in (_TGState.ACTIVE, _TGState.DRAINING):
+                rejected = True
                 task.add_done_callback(_retrieve_task_exception)
-                raise RuntimeError(
-                    "TaskGroup is not active: cannot start_soon() after the group exited"
+            else:
+                cancel_now = (
+                    pre_cancel
+                    or self._cancel_reason != _CancelReason.NONE
+                    or self._cancel_scope.cancel_called
                 )
-            if (
-                pre_cancel
-                or self._cancel_reason != _CancelReason.NONE
-                or self._cancel_scope.cancel_called
-            ):
-                self._cancelled_by_group.add(task)
-                child_scope.cancel()
-            self._children.add(handle)
+                if cancel_now:
+                    self._cancelled_by_group.add(task)
+                self._children.add(handle)
+        if rejected:
+            child_scope.cancel()
+            raise RuntimeError(
+                "TaskGroup is not active: cannot start_soon() after the group exited"
+            )
+        if cancel_now:
+            child_scope.cancel()
         task.add_done_callback(self._on_child_done)
         return handle
 
@@ -796,7 +851,7 @@ class TaskGroup:
         :param args: Additional arguments to forward to `coro_fn`.
         :returns: A :class:`TaskHandle` referencing the started child task.
         :raises RuntimeError: If the task exits or crashes before calling `task_status.started()`,
-                            or if called after the TaskGroup has exited.
+                            or if called before entering or after the TaskGroup has exited.
         """
         current_loop = asyncio.get_running_loop()
         if self._loop is not None and current_loop is not self._loop:
@@ -804,33 +859,47 @@ class TaskGroup:
                 "TaskGroup is physically scoped to a single event loop and cannot spawn tasks "
                 "from a foreign event loop or thread. Use EventLoopThreadPool for cross-loop tasks."
             )
+        pre_cancel = False
+        child_scope = CancelScope()
         with self._children_lock:
-            if self._state not in (_TGState.IDLE, _TGState.ACTIVE, _TGState.DRAINING):
+            if self._state == _TGState.IDLE:
+                raise RuntimeError(
+                    "TaskGroup is not active: enter 'async with tg:' before calling start()"
+                )
+            if self._state not in (_TGState.ACTIVE, _TGState.DRAINING):
                 raise RuntimeError("TaskGroup is not active: cannot start() after the group exited")
-            child_scope = CancelScope()
             pre_cancel = (
                 self._cancel_reason != _CancelReason.NONE or self._cancel_scope.cancel_called
             )
-            if pre_cancel:
-                child_scope.cancel()
             self._child_cancel_scopes.add(child_scope)
+        if pre_cancel:
+            child_scope.cancel()
 
         task_status = TaskStatus()
         limiter = self._limiter
         child_args = (task_status, *args)
+        done_event: Event | None = None
 
         if self._pool is not None:
+            done_event = Event()
             try:
                 if limiter is not None:
-                    fut: asyncio.Future[Any] = self._pool.submit(
+                    fut: asyncio.Future[Any] = self._pool._submit_with_done_event(
                         _wrap_with_limiter,
                         limiter,
                         coro_fn,
                         child_args,
                         cancel_scope=child_scope,
+                        done_event=done_event,
                     )
                 else:
-                    fut = self._pool.submit(coro_fn, task_status, *args, cancel_scope=child_scope)
+                    fut = self._pool._submit_with_done_event(
+                        coro_fn,
+                        task_status,
+                        *args,
+                        cancel_scope=child_scope,
+                        done_event=done_event,
+                    )
             except BaseException:
                 self._discard_child_scope(child_scope)
                 raise
@@ -845,56 +914,80 @@ class TaskGroup:
             self._discard_child_scope(child_scope)
 
         fut.add_done_callback(_on_start_child_done)
-        handle = TaskHandle(fut)
+        handle = TaskHandle(fut, current_loop)
         handle._start_event = task_status._started
+        rejected = False
+        cancel_now = False
         with self._children_lock:
-            if self._state not in (_TGState.IDLE, _TGState.ACTIVE, _TGState.DRAINING):
-                child_scope.cancel()
+            if self._state not in (_TGState.ACTIVE, _TGState.DRAINING):
+                rejected = True
                 if self._pool is None:
                     fut.add_done_callback(_retrieve_task_exception)
-                raise RuntimeError("TaskGroup is not active: cannot start() after the group exited")
-            if (
-                pre_cancel
-                or self._cancel_reason != _CancelReason.NONE
-                or self._cancel_scope.cancel_called
-            ):
-                self._cancelled_by_group.add(fut)
-                child_scope.cancel()
-            self._starting_futures.add(fut)
-            self._children.add(handle)
+            else:
+                if done_event is not None:
+                    self._pool_done_events.append(done_event)
+                cancel_now = (
+                    pre_cancel
+                    or self._cancel_reason != _CancelReason.NONE
+                    or self._cancel_scope.cancel_called
+                )
+                if cancel_now:
+                    self._cancelled_by_group.add(fut)
+                self._starting_futures.add(fut)
+                self._children.add(handle)
+        if rejected:
+            child_scope.cancel()
+            raise RuntimeError("TaskGroup is not active: cannot start() after the group exited")
+        if cancel_now:
+            child_scope.cancel()
         fut.add_done_callback(lambda _f: task_status._started.set())
         fut.add_done_callback(self._on_child_done)
         try:
             await task_status._started.wait()
-        finally:
+        except BaseException:
             with self._children_lock:
                 self._starting_futures.discard(fut)
-            if fut.done():
-                exc: BaseException | None = None
-                if fut.cancelled():
-                    if not task_status._called:
-                        exc = asyncio.CancelledError()
-                else:
-                    fut_exc = fut.exception()
-                    if fut_exc is not None:
-                        exc = fut_exc
-                    elif not task_status._called:
-                        raise RuntimeError("Child exited without calling task_status.started()")
-                if exc is not None:
+                if not task_status._called and not fut.done():
+                    self._cancelled_by_group.add(fut)
+            if not task_status._called and not fut.done():
+                child_scope.cancel()
+            raise
+
+        with self._children_lock:
+            self._starting_futures.discard(fut)
+
+        if fut.done():
+            if fut.cancelled():
+                if not task_status._called:
                     with self._children_lock:
                         self._consumed.add(fut)
-                        siblings = [
-                            h._task
-                            for h in self._children
-                            if h._task is not fut and not h._task.done()
-                        ]
-                        self._cancelled_by_group.update(siblings)
-                        if self._cancel_reason == _CancelReason.NONE:
-                            self._cancel_reason = _CancelReason.CHILD_FAILURE
-                        scopes = list(self._child_cancel_scopes)
-                    for s in scopes:
-                        s.cancel()
-                    raise exc
+                    raise asyncio.CancelledError()
+                return handle
+
+            fut_exc = fut.exception()
+            if fut_exc is not None:
+                if isinstance(fut_exc, asyncio.CancelledError):
+                    if not task_status._called:
+                        with self._children_lock:
+                            self._consumed.add(fut)
+                        raise fut_exc
+                    return handle
+                with self._children_lock:
+                    self._consumed.add(fut)
+                    siblings = [
+                        h._task for h in self._children if h._task is not fut and not h._task.done()
+                    ]
+                    self._cancelled_by_group.update(siblings)
+                    if self._cancel_reason == _CancelReason.NONE:
+                        self._cancel_reason = _CancelReason.CHILD_FAILURE
+                    scopes = list(self._child_cancel_scopes)
+                for s in scopes:
+                    s.cancel()
+                raise fut_exc
+            if not task_status._called:
+                with self._children_lock:
+                    self._consumed.add(fut)
+                raise RuntimeError("Child exited without calling task_status.started()")
         return handle
 
     def _cancel_from_context(self) -> None:

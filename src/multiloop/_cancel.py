@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import math
 import threading
 import weakref
@@ -179,6 +180,8 @@ class CancelScope:
         "_lock",
         "_loop",
         "_mode",
+        "_owner_token",
+        "_pool_bound",
         "_shield",
         "_state",
     )
@@ -200,6 +203,8 @@ class CancelScope:
         self._state: _RawTaskCancelStateProtocol | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._deadline_handle: asyncio.TimerHandle | None = None
+        self._owner_token: int | None = None
+        self._pool_bound = False
 
     @property
     def cancel_called(self) -> bool:
@@ -284,8 +289,23 @@ class CancelScope:
             if self._shield == flag:
                 return
             self._shield = flag
-            if self._state is not None and self._entry_id is not None:
-                self._state.set_shield(self._entry_id, flag)
+            state = self._state
+            entry_id = self._entry_id
+        if state is not None and entry_id is not None:
+            state.set_shield(entry_id, flag)
+
+    def _claim_for_pool_submit(self) -> None:
+        with self._lock:
+            if self._entered or self._exited or self._pool_bound:
+                raise RuntimeError(
+                    "CancelScope cannot be reused across pool submissions or re-entered"
+                )
+            self._pool_bound = True
+
+    def _release_pool_submit_claim(self) -> None:
+        with self._lock:
+            if not self._entered:
+                self._pool_bound = False
 
     def _effectively_cancelled(self) -> bool:
         with self._lock:
@@ -328,6 +348,7 @@ class CancelScope:
             self._entered = True
             self._loop = loop
             self._state = state
+            self._owner_token = state.task_token
             self._enter_cancelling = task.cancelling()
             deadline = self._deadline
             if deadline != float("inf") and deadline <= loop.time():
@@ -368,26 +389,37 @@ class CancelScope:
         exc_val: BaseException | None,
         exc_tb: Any,
     ) -> bool | None:
+        task = asyncio.current_task()
+        task_state = _get_cancel_state_if_any(task)
         with self._lock:
-            self._exited = True
-            self._deadline_gen += 1
-            handle = self._deadline_handle
-            self._deadline_handle = None
+            if not self._entered or self._exited:
+                raise RuntimeError("CancelScope.__aexit__ called without an active __aenter__")
+            if self._owner_token is not None and (
+                task_state is None or task_state.task_token != self._owner_token
+            ):
+                raise RuntimeError("CancelScope must be exited from the same task that entered it")
             state = self._state
-            self._state = None
             entry_id = self._entry_id
-            self._entry_id = None
-            self._loop = None
-            cancel_called = self._cancel_called
-            enter_cancelling = self._enter_cancelling
-
-        if handle is not None:
-            handle.cancel()
 
         was_cancelled = False
         outer_cancelled = False
         if state is not None and entry_id is not None:
             was_cancelled, outer_cancelled = state.pop_scope_status(entry_id)
+
+        with self._lock:
+            self._exited = True
+            self._deadline_gen += 1
+            handle = self._deadline_handle
+            self._deadline_handle = None
+            self._state = None
+            self._entry_id = None
+            self._loop = None
+            self._owner_token = None
+            cancel_called = self._cancel_called
+            enter_cancelling = self._enter_cancelling
+
+        if handle is not None:
+            handle.cancel()
 
         if exc_type is not None and not issubclass(exc_type, asyncio.CancelledError):
             return False
@@ -431,16 +463,24 @@ def _set_result_if_pending(fut: asyncio.Future[None]) -> None:
         fut.set_result(None)
 
 
+def _notify_done(_done: asyncio.Future[Any], target: asyncio.Future[None]) -> None:
+    if not target.done():
+        target.set_result(None)
+
+
 async def sleep(delay: float) -> None:
     """Sleep for *delay* seconds while honoring active :class:`CancelScope` cancellation."""
-    if math.isnan(delay):
-        raise ValueError("delay must not be NaN")
+    if math.isnan(delay) or delay == float("-inf"):
+        raise ValueError("delay must not be NaN or negative infinity")
     if delay <= 0:
         await checkpoint()
         return
     _check_not_cancelled()
     loop = asyncio.get_running_loop()
     fut: asyncio.Future[None] = loop.create_future()
+    if math.isinf(delay):
+        await _await_cancellable(loop, fut)
+        return
     handle = loop.call_later(delay, _set_result_if_pending, fut)
     try:
         await _await_cancellable(loop, fut)
@@ -484,11 +524,17 @@ async def wait_cancellable[T](awaitable: Awaitable[T]) -> T:
     except BaseException:
         if not child.done():
             child.cancel()
-            try:
-                await child
-            except BaseException:
-                pass
-        elif not child.cancelled():
+            while not child.done():
+                done_fut: asyncio.Future[None] = loop.create_future()
+                cb = functools.partial(_notify_done, target=done_fut)
+                child.add_done_callback(cb)
+                try:
+                    await done_fut
+                except asyncio.CancelledError:
+                    pass
+                finally:
+                    child.remove_done_callback(cb)
+        if not child.cancelled():
             child.exception()
         raise
 

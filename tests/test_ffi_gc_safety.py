@@ -690,12 +690,12 @@ def test_cyclic_ffi_primitives_collected() -> None:
     def _build_cyclic_lock() -> weakref.ref[Lock]:
         lock = Lock()
         owner = _CyclicOwner(lock)
-        assert lock._raw.try_acquire(1, 1, weakref.ref(owner))
+        assert lock._raw.try_acquire(1, weakref.ref(owner))
         loop = asyncio.new_event_loop()
         try:
             fut = loop.create_future()
             fut.add_done_callback(lambda _f, _lock=lock, _owner=owner: None)
-            ticket = lock._raw.acquire_or_register(2, 1, weakref.ref(owner), loop, fut)
+            ticket = lock._raw.acquire_or_register(2, weakref.ref(owner), loop, fut)
             assert ticket is not None
         finally:
             loop.close()
@@ -834,15 +834,19 @@ def test_sync_timeouts_nan_and_infinite() -> None:
 
 
 def test_capacity_limiter_non_finite_raises_value_error() -> None:
-    """CapacityLimiter rejects non-finite total_tokens with ValueError (never OverflowError)."""
+    """CapacityLimiter requires integer total_tokens >= 1 (rejects float/bool/<=0)."""
+    with pytest.raises(TypeError):
+        CapacityLimiter(math.inf)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        CapacityLimiter(math.nan)  # type: ignore[arg-type]
     with pytest.raises(ValueError):
-        CapacityLimiter(math.inf)
-    with pytest.raises(ValueError):
-        CapacityLimiter(math.nan)
+        CapacityLimiter(0)
 
     limiter = CapacityLimiter(2)
+    with pytest.raises(TypeError):
+        limiter.total_tokens = math.inf  # type: ignore[assignment]
+    with pytest.raises(TypeError):
+        limiter.total_tokens = math.nan  # type: ignore[assignment]
     with pytest.raises(ValueError):
-        limiter.total_tokens = math.inf
-    with pytest.raises(ValueError):
-        limiter.total_tokens = math.nan
-    assert limiter.total_tokens == 2.0
+        limiter.total_tokens = -1
+    assert limiter.total_tokens == 2

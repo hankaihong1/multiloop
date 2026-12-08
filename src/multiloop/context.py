@@ -94,16 +94,30 @@ class AsyncContext:
         :param kwargs: Keyword arguments to forward to `target`.
         :returns: An :class:`asyncio.Future` tracking the task's execution.
         """
+        if "cancel_scope" in kwargs:
+            if asyncio.iscoroutine(target):
+                target.close()
+            raise TypeError(
+                "AsyncContext.submit() manages its own CancelScope; do not pass cancel_scope="
+            )
+
+        cancelled_before = False
+        scope: CancelScope | None = None
         with self._lock:
             if self._cancelled:
-                if asyncio.iscoroutine(target):
-                    target.close()
-                caller_loop = asyncio.get_running_loop()
-                fut: asyncio.Future[Any] = caller_loop.create_future()
-                fut.cancel()
-                return fut
-            scope = CancelScope()
+                cancelled_before = True
+            else:
+                scope = CancelScope()
 
+        if cancelled_before:
+            if asyncio.iscoroutine(target):
+                target.close()
+            caller_loop = asyncio.get_running_loop()
+            fut: asyncio.Future[Any] = caller_loop.create_future()
+            fut.cancel()
+            return fut
+
+        assert scope is not None
         fut_res: asyncio.Future[Any] = pool.submit(target, *args, cancel_scope=scope, **kwargs)
 
         cancel_now = False
@@ -173,11 +187,15 @@ class AsyncContext:
         :returns: A :class:`~multiloop.TaskGroup` instance linked to this context.
         """
         tg = TaskGroup(name=name, max_concurrency=max_concurrency, limiter=limiter, pool=pool)
+        tg._context_ref = self
+        cancelled_now = False
         with self._lock:
             if self._cancelled:
-                tg._cancel_from_context()
+                cancelled_now = True
             else:
                 self._task_groups.add(tg)
+        if cancelled_now:
+            tg._cancel_from_context()
         return tg
 
     async def __aenter__(self) -> Self:
