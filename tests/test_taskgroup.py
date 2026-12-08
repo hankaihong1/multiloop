@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from multiloop import Event, TaskState, current_effective_deadline, sleep
+from multiloop import AsyncContext, Event, TaskState, current_effective_deadline, sleep
 from multiloop._taskgroup import TaskGroup, TaskHandle, TaskStatus, _TGState
 
 
@@ -1190,3 +1190,20 @@ async def test_taskgroup_inside_cancelled_task_finally_uses_enter_cancelling_bas
     t.cancel()
     with pytest.raises(ValueError, match="cleanup boom"):
         await asyncio.wait_for(t, timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_taskgroup_cancel_all_and_context_cancel_preserve_body_exception() -> None:
+    """Host body exceptions must propagate cleanly even when tg.cancel_all() or ctx.cancel() also fired."""
+    with pytest.raises(ValueError, match="body boom"):
+        async with TaskGroup() as tg:
+            tg.start_soon(sleep, 10.0)
+            tg.cancel_all()
+            raise ValueError("body boom")
+
+    ctx = AsyncContext()
+    with pytest.raises(ValueError, match="ctx body boom"):
+        async with ctx.task_group() as tg2:
+            tg2.start_soon(sleep, 10.0)
+            ctx.cancel()
+            raise ValueError("ctx body boom")

@@ -582,13 +582,24 @@ async def select_channel(
 class _TrackedCoroutine(Coroutine[Any, Any, Any]):
     """Coroutine wrapper for AsyncWaitGroup.track that guards against counter leaks."""
 
-    __slots__ = ("_gen", "_stepped", "_target", "_wg")
+    __slots__ = ("_done_called", "_gen", "_stepped", "_target", "_wg")
 
     def __init__(self, target: Any, wg: AsyncWaitGroup) -> None:
         self._target = target
         self._wg = wg
         self._stepped = False
+        self._done_called = False
         self._gen: Generator[Any, None, Any] | None = None
+
+    def _mark_done_once(self) -> None:
+        if not self._done_called:
+            self._done_called = True
+            self._wg.done()
+
+    def _close_target(self) -> None:
+        target = self._target
+        if target is not None and asyncio.iscoroutine(target):
+            target.close()
 
     def _ensure_gen(self) -> Generator[Any, None, Any]:
         if self._gen is None:
@@ -607,27 +618,32 @@ class _TrackedCoroutine(Coroutine[Any, Any, Any]):
                 return res
             return self._target
         finally:
-            self._wg.done()
+            self._mark_done_once()
 
     def send(self, value: Any) -> Any:
         self._stepped = True
         return self._ensure_gen().send(value)
 
     def throw(self, *args: Any, **kwargs: Any) -> Any:
-        self._stepped = True
+        if not self._stepped:
+            self._stepped = True
+            self._close_target()
+            try:
+                self._mark_done_once()
+            except Exception:
+                pass
         return self._ensure_gen().throw(*args, **kwargs)
 
     def close(self) -> None:
         if not self._stepped:
             self._stepped = True
             try:
-                self._wg.done()
+                self._mark_done_once()
             except Exception:
                 pass
         if self._gen is not None:
             self._gen.close()
-        if asyncio.iscoroutine(self._target):
-            self._target.close()
+        self._close_target()
 
     def __await__(self) -> Generator[Any, None, Any]:
         return self._ensure_gen()
@@ -636,7 +652,7 @@ class _TrackedCoroutine(Coroutine[Any, Any, Any]):
         # Under Python 3.14t (free-threaded), __del__ runs in an arbitrary GC finalizer thread.
         # Calling self._wg.done() here would risk unpredictable cross-thread re-entrancy and
         # deadlock under PyO3 lock acquisitions. Instead, emit RuntimeWarning to report the leak.
-        if not self._stepped:
+        if not self._stepped and not self._done_called:
             self._stepped = True
             warnings.warn(
                 "Tracked coroutine was never awaited; AsyncWaitGroup counter leaked",
@@ -645,8 +661,8 @@ class _TrackedCoroutine(Coroutine[Any, Any, Any]):
             )
             if self._gen is not None:
                 self._gen.close()
-            if hasattr(self, "_target") and asyncio.iscoroutine(self._target):
-                self._target.close()
+            if hasattr(self, "_target"):
+                self._close_target()
 
 
 class _WaitGroupHoldingGuard(AbstractAsyncContextManager[None]):

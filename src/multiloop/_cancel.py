@@ -135,9 +135,12 @@ async def _await_cancellable(
         raise asyncio.CancelledError()
 
     try:
-        return await fut
+        res = await fut
     finally:
         state.unpark_waiter(park_id)
+    if state.is_effectively_cancelled():
+        raise asyncio.CancelledError()
+    return res
 
 
 def _cancel_handle_on_loop(
@@ -421,40 +424,21 @@ class CancelScope:
         if handle is not None:
             handle.cancel()
 
-        if exc_type is not None and not issubclass(exc_type, asyncio.CancelledError):
+        if exc_type is None or not issubclass(exc_type, asyncio.CancelledError):
             return False
 
         task = asyncio.current_task()
         external_cancelled = task is not None and task.cancelling() > enter_cancelling
 
-        if exc_type is not None:
-            if external_cancelled or outer_cancelled:
-                return False
-            if cancel_called or was_cancelled:
-                if self._mode == MOVE_ON:
-                    with self._lock:
-                        self._cancelled_caught = True
-                    return True
-                if self._mode == FAIL_AFTER:
-                    raise TimeoutError("Deadline exceeded") from exc_val
+        if external_cancelled or outer_cancelled:
             return False
-
         if cancel_called or was_cancelled:
             if self._mode == MOVE_ON:
-                if external_cancelled or outer_cancelled:
-                    return False
                 with self._lock:
                     self._cancelled_caught = True
                 return True
             if self._mode == FAIL_AFTER:
-                if external_cancelled:
-                    raise asyncio.CancelledError()
-                if outer_cancelled:
-                    return False
-                raise TimeoutError("Deadline exceeded")
-            if self._mode == PLAIN:
-                raise asyncio.CancelledError()
-
+                raise TimeoutError("Deadline exceeded") from exc_val
         return False
 
 
